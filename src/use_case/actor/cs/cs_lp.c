@@ -24,6 +24,7 @@
 
 #include "src/common/array_util.h"
 #include "src/common/eebus_arguments.h"
+#include "src/spine/device/device_local.h"
 #include "src/spine/entity/entity_local.h"
 #include "src/spine/feature/feature_local.h"
 #include "src/spine/model/error_types.h"
@@ -437,12 +438,40 @@ EebusError AddElectricalConnection(CsLpUseCase* self, EntityLocalObject* entity)
   return ElectricalConnectionServerAddCharacteristic(&ecs, &new_characteristic);
 }
 
+EntityLocalObject* CsLpGetHeartbeatClientEntity(const CsLpUseCase* self) {
+  DeviceLocalObject* const device = ENTITY_LOCAL_GET_DEVICE(USE_CASE(self)->local_entity);
+  return DEVICE_LOCAL_GET_ENTITY_WITH_TYPE(device, kEntityTypeTypeDeviceInformation);
+}
+
+// The use case spec allows one Feature of a type per Entity. The server
+// DeviceDiagnosis stays on the use case entity, so the heartbeat client sits on
+// the device information entity.
+static EebusError AddDeviceDiagnosisClientFeature(CsLpUseCase* self) {
+  EntityLocalObject* const entity = CsLpGetHeartbeatClientEntity(self);
+  if (entity == NULL) {
+    return kEebusErrorInputArgumentNull;
+  }
+
+  if (ENTITY_LOCAL_GET_FEATURE_WITH_TYPE_AND_ROLE(entity, kFeatureTypeTypeDeviceDiagnosis, kRoleTypeClient) != NULL) {
+    return kEebusErrorOk;
+  }
+
+  if (ENTITY_LOCAL_ADD_FEATURE_WITH_TYPE_AND_ROLE(entity, kFeatureTypeTypeDeviceDiagnosis, kRoleTypeClient) == NULL) {
+    return kEebusErrorMemoryAllocate;
+  }
+
+  return kEebusErrorOk;
+}
+
 EebusError AddFeatures(CsLpUseCase* self, EntityLocalObject* entity) {
   // Client features
-  ENTITY_LOCAL_ADD_FEATURE_WITH_TYPE_AND_ROLE(entity, kFeatureTypeTypeDeviceDiagnosis, kRoleTypeClient);
+  EebusError err = AddDeviceDiagnosisClientFeature(self);
+  if (err != kEebusErrorOk) {
+    return err;
+  }
 
   // Server features
-  EebusError err = AddLoadControlFeature(self, entity);
+  err = AddLoadControlFeature(self, entity);
   if (err != kEebusErrorOk) {
     return err;
   }
