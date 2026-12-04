@@ -185,8 +185,12 @@ int32_t WebsocketGetCloseError(const WebsocketObject* self) {
 void WebsocketScheduleWrite(WebsocketObject* self) {
   Websocket* const ws = WEBSOCKET(self);
 
+  EEBUS_MUTEX_LOCK(ws->wr_mutex);
   struct lws* const wsi = ws->wsi;
-  if ((wsi != NULL) && (ws->close_pending || !EEBUS_QUEUE_IS_EMPTY(ws->wr_queue))) {
+  const bool pending    = ws->close_pending || !EEBUS_QUEUE_IS_EMPTY(ws->wr_queue);
+  EEBUS_MUTEX_UNLOCK(ws->wr_mutex);
+
+  if ((wsi != NULL) && pending) {
     lws_callback_on_writable(wsi);
   }
 }

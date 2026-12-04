@@ -573,8 +573,16 @@ int WebsocketClientServiceCallback(
       return WebsocketOnReceive(WEBSOCKET_OBJECT(ws), in, len);
     }
 
-    case LWS_CALLBACK_CLIENT_CLOSED: {
+    case LWS_CALLBACK_CLIENT_CLOSED:
+    // lws reports a client closed during the upgrade request as an HTTP client close
+    case LWS_CALLBACK_CLOSED_CLIENT_HTTP: {
       return WebsocketClientOnWsiDestroy(ws);
+    }
+
+    // Last callback before lws frees the wsi, whatever closed it
+    case LWS_CALLBACK_WSI_DESTROY: {
+      WebsocketClientForgetWsi(WEBSOCKET(ws));
+      return 0;
     }
 
     default: {
