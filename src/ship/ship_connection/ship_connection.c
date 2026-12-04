@@ -785,7 +785,7 @@ void SmeHelloReadyStateEvaluateReceivedHelloMessage(ShipConnection* self) {
 }
 
 void SmeHelloStateReadyListen(ShipConnection* self) {
-  const EebusError error = ShipConnectionReceive(self, &self->msg, tHelloInit);
+  const EebusError error = ShipConnectionReceive(self, &self->msg, tHelloInit + tHelloReadyMargin);
 
   switch (error) {
     case kEebusErrorOk: {

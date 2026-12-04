@@ -40,6 +40,9 @@ enum {
   tHelloProlongThrInc     = SECONDS(30),
   tHelloProlongWaitingGap = SECONDS(15),
   tHelloProlongMin        = SECONDS(1),
+  // Slack on the local Wait-For-Ready-Timer. A peer that waits the whole
+  // announced time answers after the timer started before the hello was sent.
+  tHelloReadyMargin = SECONDS(2),
   kShipCloseMaxTimeMs     = 500,  // SHIP 13.4.7: maxTime announced for the peer's close confirm
   tSpineInitialTimeout    = SECONDS(30),  // Close if the peer sends no SPINE data after data exchange starts
 };
