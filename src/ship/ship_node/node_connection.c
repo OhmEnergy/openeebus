@@ -100,6 +100,7 @@ NodeConnectionConstruct(NodeConnection* nc, const char* ski, struct ShipNode* ow
   nc->superseded                    = NULL;
   nc->dialed_connection             = NULL;
   nc->dial_in_flight                = false;
+  nc->incoming_double_pending       = false;
   nc->dial_deferred                 = false;
   nc->redial_grace                  = false;
   nc->superseded_handshake_complete = false;
@@ -326,6 +327,7 @@ ShipConnectionObject* ReleaseSupersededConnection(NodeConnectionObject* self) {
 
   nc->superseded                    = NULL;
   nc->superseded_handshake_complete = false;
+  nc->incoming_double_pending       = false;
   return sc;
 }
 
@@ -338,6 +340,7 @@ void RestoreSupersededConnection(NodeConnectionObject* self) {
   nc->handshake_complete            = nc->superseded_handshake_complete;
   nc->superseded                    = NULL;
   nc->superseded_handshake_complete = false;
+  nc->incoming_double_pending       = false;
   nc->pending_approval_id           = 0;
   nc->is_attempt_running            = (nc->connection != NULL);
 }
@@ -356,5 +359,6 @@ void SwapSupersededConnection(NodeConnectionObject* self) {
   nc->handshake_complete            = nc->superseded_handshake_complete;
   nc->superseded                    = sc;
   nc->superseded_handshake_complete = complete;
+  nc->incoming_double_pending       = false;
   nc->pending_approval_id           = 0;
 }

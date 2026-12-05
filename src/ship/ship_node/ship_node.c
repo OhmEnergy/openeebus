@@ -695,6 +695,27 @@ static void ShipNodeOnClientConnectionEstablished(ShipNode* self, const char* sk
   }
 }
 
+// Runs on the connection thread of an incoming connection once the peer sent
+// its CMI message, which follows the TLS handshake and the WebSocket upgrade.
+// An incoming connection that set another connection to the peer aside is the
+// most recent one from here on, so the older one is resolved now (SHIP 12.2.3).
+static void ShipNodeOnIncomingConnectionEstablished(ShipNode* self, const char* ski) {
+  ShipConnectionObject* older = NULL;
+
+  EEBUS_MUTEX_LOCK(self->mutex);
+  NodeConnectionObject* nc = NODE_CONNECTION_CONTAINER_FIND_WITH_SKI(self->connections, ski);
+  if ((nc != NULL) && NodeConnectionIsIncomingDoublePending(NODE_CONNECTION(nc))) {
+    NODE_CONNECTION(nc)->incoming_double_pending = false;
+    older                                        = NODE_CONNECTION(nc)->superseded;
+  }
+
+  EEBUS_MUTEX_UNLOCK(self->mutex);
+
+  if (older != NULL) {
+    ShipNodeResolveDoubleConnection(self, ski, older);
+  }
+}
+
 void HandleShipStateUpdate(InfoProviderObject* self, const char* ski, SmeState state, const char* err) {
   UNUSED(err);
   ShipNode* const sn = SHIP_NODE(self);
@@ -703,6 +724,8 @@ void HandleShipStateUpdate(InfoProviderObject* self, const char* ski, SmeState s
 
   if (state == kCmiStateClientEvaluate) {
     ShipNodeOnClientConnectionEstablished(sn, ski);
+  } else if (state == kCmiStateServerEvaluate) {
+    ShipNodeOnIncomingConnectionEstablished(sn, ski);
   }
 
   if (state == kDataExchange) {
@@ -1512,13 +1535,15 @@ int ShipNodeOnWebsocketServerConnectionCallback(const char* ski, WebsocketCreato
     return -1;
   }
 
-  const bool resolve_now            = double_connection && !NodeConnectionIsSupersededDialPending(NODE_CONNECTION(nc));
-  ShipConnectionObject* const older = resolve_now ? NODE_CONNECTION(nc)->superseded : NULL;
-  EEBUS_MUTEX_UNLOCK(sn->mutex);
-
-  if (older != NULL) {
-    ShipNodeResolveDoubleConnection(sn, ski, older);
+  // The older connection stays open until the peer has sent its CMI message on
+  // this one, see ShipNodeOnIncomingConnectionEstablished(). A peer that drops
+  // the new connection straight after the WebSocket opens, as it does when it
+  // is itself dialling, then leaves the older connection as the only one.
+  if (double_connection) {
+    NODE_CONNECTION(nc)->incoming_double_pending = !NodeConnectionIsSupersededDialPending(NODE_CONNECTION(nc));
   }
+
+  EEBUS_MUTEX_UNLOCK(sn->mutex);
 
   return 0;
 }

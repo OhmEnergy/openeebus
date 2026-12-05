@@ -45,6 +45,11 @@ struct NodeConnection {
   const ShipConnectionObject* dialed_connection;
   /** The dialled connection has not been answered by the peer yet */
   bool dial_in_flight;
+  /**
+   * The current connection is an incoming one that set another connection
+   * aside, and the peer has not sent its CMI message yet.
+   */
+  bool incoming_double_pending;
   /** A dial to this peer waits for the node's dial slot */
   bool dial_deferred;
   /**
@@ -92,6 +97,17 @@ NodeConnectionHasPendingApproval(const NodeConnection* self, const ShipConnectio
 static inline bool NodeConnectionIsSupersededDialPending(const NodeConnection* self) {
   return (self != NULL) && self->dial_in_flight && (self->dialed_connection != NULL)
          && (self->superseded == self->dialed_connection);
+}
+
+/**
+ * Caller holds the node mutex. The current connection is an incoming one that
+ * set an older connection aside, and the peer has not sent its CMI message yet.
+ * Until it has, the older connection is not closed: a peer may drop the new
+ * connection at once, and then the older one is all the node has left.
+ */
+static inline bool NodeConnectionIsIncomingDoublePending(const NodeConnection* self) {
+  return (self != NULL) && self->incoming_double_pending && (self->connection != NULL)
+         && (self->superseded != NULL);
 }
 
 #ifdef __cplusplus

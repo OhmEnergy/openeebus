@@ -422,3 +422,75 @@ TEST(NodeConnectionTimerTest, DeleteWithArmedTimerNoCrash) {
   EXPECT_EQ(heap_used, 0);
   CheckForMemoryLeaks();
 }
+
+TEST_F(NodeConnectionTest, AnIncomingDoubleConnectionIsPendingUntilItsCmiArrives) {
+  NodeConnection* peer = NODE_CONNECTION(nc_);
+  ShipConnectionObject older{};
+  ShipConnectionObject incoming{};
+  peer->connection         = &older;
+  peer->handshake_complete = true;
+  ASSERT_TRUE(NODE_CONNECTION_SUPERSEDE_CONNECTION(nc_));
+  peer->connection = &incoming;
+  EXPECT_FALSE(NodeConnectionIsIncomingDoublePending(peer));
+
+  peer->incoming_double_pending = true;
+  EXPECT_TRUE(NodeConnectionIsIncomingDoublePending(peer));
+
+  peer->incoming_double_pending = false;
+  EXPECT_FALSE(NodeConnectionIsIncomingDoublePending(peer));
+  EXPECT_FALSE(NodeConnectionIsIncomingDoublePending(nullptr));
+
+  NODE_CONNECTION_RELEASE_SUPERSEDED_CONNECTION(nc_);
+  NODE_CONNECTION_RELEASE_SHIP_CONNECTION(nc_);
+}
+
+TEST_F(NodeConnectionTest, NothingIsPendingWithoutAConnectionSetAside) {
+  NodeConnection* peer = NODE_CONNECTION(nc_);
+  ShipConnectionObject incoming{};
+  peer->connection              = &incoming;
+  peer->incoming_double_pending = true;
+
+  EXPECT_FALSE(NodeConnectionIsIncomingDoublePending(peer));
+
+  peer->incoming_double_pending = false;
+  NODE_CONNECTION_RELEASE_SHIP_CONNECTION(nc_);
+}
+
+TEST_F(NodeConnectionTest, RestoringTheOlderConnectionEndsThePendingDouble) {
+  NodeConnection* peer = NODE_CONNECTION(nc_);
+  ShipConnectionObject older{};
+  ShipConnectionObject incoming{};
+  peer->connection         = &older;
+  peer->handshake_complete = true;
+  ASSERT_TRUE(NODE_CONNECTION_SUPERSEDE_CONNECTION(nc_));
+  peer->connection              = &incoming;
+  peer->incoming_double_pending = true;
+
+  // The incoming connection closes first, so the older one takes over again
+  NODE_CONNECTION_RESTORE_SUPERSEDED_CONNECTION(nc_);
+  EXPECT_EQ(peer->connection, &older);
+  EXPECT_TRUE(peer->handshake_complete);
+  EXPECT_FALSE(peer->incoming_double_pending);
+  EXPECT_FALSE(NodeConnectionIsIncomingDoublePending(peer));
+
+  NODE_CONNECTION_RELEASE_SHIP_CONNECTION(nc_);
+}
+
+TEST_F(NodeConnectionTest, ReleasingOrSwappingTheSetAsideConnectionEndsThePendingDouble) {
+  NodeConnection* peer = NODE_CONNECTION(nc_);
+  ShipConnectionObject older{};
+  ShipConnectionObject incoming{};
+  peer->connection = &older;
+  ASSERT_TRUE(NODE_CONNECTION_SUPERSEDE_CONNECTION(nc_));
+  peer->connection              = &incoming;
+  peer->incoming_double_pending = true;
+
+  NODE_CONNECTION_SWAP_SUPERSEDED_CONNECTION(nc_);
+  EXPECT_FALSE(peer->incoming_double_pending);
+
+  peer->incoming_double_pending = true;
+  NODE_CONNECTION_RELEASE_SUPERSEDED_CONNECTION(nc_);
+  EXPECT_FALSE(peer->incoming_double_pending);
+
+  NODE_CONNECTION_RELEASE_SHIP_CONNECTION(nc_);
+}
