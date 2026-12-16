@@ -439,24 +439,24 @@ EebusError AddElectricalConnection(CsLpUseCase* self, EntityLocalObject* entity)
 }
 
 EntityLocalObject* CsLpGetHeartbeatClientEntity(const CsLpUseCase* self) {
-  DeviceLocalObject* const device = ENTITY_LOCAL_GET_DEVICE(USE_CASE(self)->local_entity);
-  return DEVICE_LOCAL_GET_ENTITY_WITH_TYPE(device, kEntityTypeTypeDeviceInformation);
+  return USE_CASE(self)->local_entity;
 }
 
-// The use case spec allows one Feature of a type per Entity. The server
-// DeviceDiagnosis stays on the use case entity, so the heartbeat client sits on
-// the device information entity.
+// LPC IG 3.3: an Actor implements its client and server Features in the same
+// Entity, and the client functionality uses featureType "Generic". The use case
+// spec allows one Feature of a type per Entity, so the heartbeat client cannot
+// be a second DeviceDiagnosis next to the server.
 static EebusError AddDeviceDiagnosisClientFeature(CsLpUseCase* self) {
   EntityLocalObject* const entity = CsLpGetHeartbeatClientEntity(self);
   if (entity == NULL) {
     return kEebusErrorInputArgumentNull;
   }
 
-  if (ENTITY_LOCAL_GET_FEATURE_WITH_TYPE_AND_ROLE(entity, kFeatureTypeTypeDeviceDiagnosis, kRoleTypeClient) != NULL) {
+  if (ENTITY_LOCAL_GET_FEATURE_WITH_TYPE_AND_ROLE(entity, kFeatureTypeTypeGeneric, kRoleTypeClient) != NULL) {
     return kEebusErrorOk;
   }
 
-  if (ENTITY_LOCAL_ADD_FEATURE_WITH_TYPE_AND_ROLE(entity, kFeatureTypeTypeDeviceDiagnosis, kRoleTypeClient) == NULL) {
+  if (ENTITY_LOCAL_ADD_FEATURE_WITH_TYPE_AND_ROLE(entity, kFeatureTypeTypeGeneric, kRoleTypeClient) == NULL) {
     return kEebusErrorMemoryAllocate;
   }
 
