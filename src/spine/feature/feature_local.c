@@ -862,8 +862,9 @@ EebusError FeatureLocalWriteToRemote(
   } else {
     const FilterType filter_t_partial_default = FILTER_PARTIAL(fcn_type, NULL, NULL, NULL);
     const FilterType* const p_filter_partial  = (filter_partial != NULL) ? filter_partial : &filter_t_partial_default;
-    const FilterType* filters[2]              = {p_filter_partial, filter_delete};
-    const size_t filters_size                 = (filter_delete != NULL) ? 2 : 1;
+    // SPINE TS 5.3.4: the delete filter precedes the partial filter.
+    const FilterType* const filters[2] = {(filter_delete != NULL) ? filter_delete : p_filter_partial, p_filter_partial};
+    const size_t filters_size          = (filter_delete != NULL) ? 2 : 1;
 
     const CmdType cmd = {
         .data_choice         = data,

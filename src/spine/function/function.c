@@ -257,12 +257,13 @@ EebusError AddFiltersToWriteCmd(
 
   memset(filter, 0, sizeof(FilterType*) * n);
 
-  if (filter_partial != NULL) {
-    filter[cmd->filter_size] = FilterPartialCreate(
+  // SPINE TS 5.3.4: the delete filter precedes the partial filter.
+  if (filter_delete != NULL) {
+    filter[cmd->filter_size] = FilterDeleteCreate(
         cmd->data_choice_type_id,
-        filter_partial->filter_id,
-        filter_partial->data_selectors_choice,
-        NULL
+        filter_delete->filter_id,
+        filter_delete->data_selectors_choice,
+        filter_delete->data_elements_choice
     );
 
     if (filter[cmd->filter_size] == NULL) {
@@ -272,12 +273,12 @@ EebusError AddFiltersToWriteCmd(
     ++cmd->filter_size;
   }
 
-  if (filter_delete != NULL) {
-    filter[cmd->filter_size] = FilterDeleteCreate(
+  if (filter_partial != NULL) {
+    filter[cmd->filter_size] = FilterPartialCreate(
         cmd->data_choice_type_id,
-        filter_delete->filter_id,
-        filter_delete->data_selectors_choice,
-        filter_delete->data_elements_choice
+        filter_partial->filter_id,
+        filter_partial->data_selectors_choice,
+        NULL
     );
 
     if (filter[cmd->filter_size] == NULL) {
