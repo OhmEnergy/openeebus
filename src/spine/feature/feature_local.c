@@ -89,6 +89,7 @@ static EebusError FunctionUpdateNotifySubscribers(
     const FilterType* filter_delete
 );
 static SenderObject* GetRemoteDeviceSender(const FeatureLocal* self, const FeatureAddressType* remote_addr);
+static FeatureTypeType GetServerFeatureType(const FeatureLocal* self, const FeatureAddressType* remote_addr);
 static EebusError ProcessRead(FeatureLocal* self, const Message* msg);
 static void PublishDataUpdateEvent(
     const FeatureLocal* self,
@@ -410,6 +411,29 @@ SenderObject* GetRemoteDeviceSender(const FeatureLocal* self, const FeatureAddre
   return DEVICE_REMOTE_GET_SENDER(dr);
 }
 
+// SPINE TS 7.3.2 / 7.4.2: serverFeatureType states the featureType of the server's feature. A Generic client
+// cannot state its own type, so the type comes from the remote server feature when it is known.
+FeatureTypeType GetServerFeatureType(const FeatureLocal* self, const FeatureAddressType* remote_addr) {
+  const FeatureTypeType own_type = FEATURE_GET_TYPE(FEATURE_OBJECT(self));
+
+  const DeviceLocalObject* const dl = FEATURE_LOCAL_GET_DEVICE(FEATURE_LOCAL_OBJECT(self));
+  if (dl == NULL) {
+    return own_type;
+  }
+
+  const DeviceRemoteObject* const dr = DEVICE_LOCAL_GET_REMOTE_DEVICE_WITH_ADDRESS(dl, remote_addr->device);
+  if (dr == NULL) {
+    return own_type;
+  }
+
+  const FeatureRemoteObject* const server = DEVICE_REMOTE_GET_FEATURE_WITH_ADDRESS(dr, remote_addr);
+  if (server == NULL) {
+    return own_type;
+  }
+
+  return FEATURE_GET_TYPE(FEATURE_OBJECT(server));
+}
+
 EebusError FeatureLocalSubscribeToRemote(FeatureLocalObject* self, const FeatureAddressType* remote_addr) {
   FeatureObject* const feature = FEATURE_OBJECT(self);
   if (FEATURE_GET_ROLE(feature) == kRoleTypeServer) {
@@ -422,10 +446,10 @@ EebusError FeatureLocalSubscribeToRemote(FeatureLocalObject* self, const Feature
     return kEebusErrorNoChange;
   }
 
-  const FeatureAddressType* const addr = FEATURE_GET_ADDRESS(feature);
-  const FeatureTypeType feature_type   = FEATURE_GET_TYPE(feature);
+  const FeatureAddressType* const addr      = FEATURE_GET_ADDRESS(feature);
+  const FeatureTypeType server_feature_type = GetServerFeatureType(fl, remote_addr);
 
-  const EebusError err = SEND_CALL_SUBSCRIBE(sender, addr, remote_addr, feature_type);
+  const EebusError err = SEND_CALL_SUBSCRIBE(sender, addr, remote_addr, server_feature_type);
   if (err != kEebusErrorOk) {
     return err;
   }
@@ -481,10 +505,10 @@ EebusError FeatureLocalBindToRemote(FeatureLocalObject* self, const FeatureAddre
     return kEebusErrorNoChange;
   }
 
-  const FeatureAddressType* const addr = FEATURE_GET_ADDRESS(feature);
-  const FeatureTypeType feature_type   = FEATURE_GET_TYPE(feature);
+  const FeatureAddressType* const addr      = FEATURE_GET_ADDRESS(feature);
+  const FeatureTypeType server_feature_type = GetServerFeatureType(fl, remote_addr);
 
-  const EebusError err = SEND_CALL_BIND(sender, addr, remote_addr, feature_type);
+  const EebusError err = SEND_CALL_BIND(sender, addr, remote_addr, server_feature_type);
   if (err != kEebusErrorOk) {
     return err;
   }
