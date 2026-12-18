@@ -85,7 +85,7 @@ void RemoveDeviceDiagnosisClient(CsLpUseCase* self);
 /**
  * @brief Entity holding the DeviceDiagnosis client feature that receives the Energy Guard's heartbeat
  * @param[in] self The use case
- * @return The device information entity, NULL if the device does not have one
+ * @return The use case entity, which also holds the server features
  */
 EntityLocalObject* CsLpGetHeartbeatClientEntity(const CsLpUseCase* self);
 
