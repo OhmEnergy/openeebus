@@ -60,6 +60,9 @@ EebusError WebsocketConstruct(Websocket* self, WebsocketCallback cb, void* ctx) 
   self->is_closed   = false;
   self->close_error = 0;
 
+  self->close_pending = false;
+  self->close_done    = false;
+
   self->wr_queue = NULL;
   self->wr_mutex = NULL;
 
@@ -182,8 +185,13 @@ int32_t WebsocketGetCloseError(const WebsocketObject* self) {
 void WebsocketScheduleWrite(WebsocketObject* self) {
   Websocket* const ws = WEBSOCKET(self);
 
-  if (!EEBUS_QUEUE_IS_EMPTY(ws->wr_queue)) {
-    lws_callback_on_writable(ws->wsi);
+  EEBUS_MUTEX_LOCK(ws->wr_mutex);
+  struct lws* const wsi = ws->wsi;
+  const bool pending    = ws->close_pending || !EEBUS_QUEUE_IS_EMPTY(ws->wr_queue);
+  EEBUS_MUTEX_UNLOCK(ws->wr_mutex);
+
+  if ((wsi != NULL) && pending) {
+    lws_callback_on_writable(wsi);
   }
 }
 
@@ -191,7 +199,8 @@ void WebsocketStaggerCallback(lws_sorted_usec_list_t* sul) {
   Websocket* const ws = lws_container_of(sul, Websocket, sul_stagger);
 
   if (ws != NULL) {
-    if (!WEBSOCKET_IS_CLOSED(WEBSOCKET_OBJECT(ws))) {
+    // A pending close still has queued frames and the close frame to write
+    if (ws->close_pending || !WEBSOCKET_IS_CLOSED(WEBSOCKET_OBJECT(ws))) {
       WEBSOCKET_SCHEDULE_WRITE(WEBSOCKET_OBJECT(ws));
     }
 
@@ -210,6 +219,13 @@ int WebsocketOnWritable(WebsocketObject* self) {
   struct lws* const wsi = ws->wsi;
   if (wsi == NULL) {
     return 0;
+  }
+
+  if (ws->close_pending && EEBUS_QUEUE_IS_EMPTY(ws->wr_queue)) {
+    // Everything queued before the close has been written: close the socket
+    const int32_t code = (ws->close_error != 0) ? ws->close_error : LWS_CLOSE_STATUS_NORMAL;
+    lws_close_reason(wsi, (enum lws_close_status)code, NULL, 0);
+    return -1;
   }
 
   WriteMessage wr_msg = {0};
@@ -332,6 +348,29 @@ static const char* WebsocketGetPeerIdentity(struct lws* wsi, const char* (*calc)
 
   EEBUS_FREE(buf);
   return identity;
+}
+
+bool WebsocketPeerCertificateIsGenuine(struct lws* wsi) {
+  if (wsi == NULL) {
+    return false;
+  }
+
+  static const size_t kMaxCertSize = 2048;
+
+  char* const buf = (char*)EEBUS_MALLOC(kMaxCertSize);
+  if (buf == NULL) {
+    return false;
+  }
+
+  union lws_tls_cert_info_results* const results = (union lws_tls_cert_info_results*)buf;
+
+  const size_t n = kMaxCertSize - sizeof(*results) + sizeof(results->ns.name);
+  const int err  = lws_tls_peer_cert_info(wsi, LWS_TLS_CERT_INFO_DER_RAW, results, n);
+  const bool genuine =
+      (err == 0) && (results->ns.len != 0) && TlsCertificateHasGenuineSki((const uint8_t*)results->ns.name, results->ns.len);
+
+  EEBUS_FREE(buf);
+  return genuine;
 }
 
 const char* WebsocketGetSkiWithWsi(struct lws* wsi) {

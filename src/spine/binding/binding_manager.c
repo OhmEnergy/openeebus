@@ -103,14 +103,25 @@ EebusError AddBinding(
   FeatureRemoteObject* const client_feature
       = DEVICE_REMOTE_GET_FEATURE_WITH_ADDRESS(remote_device, data->client_address);
 
+  if ((server_feature == NULL) || (client_feature == NULL)) {
+    return kEebusErrorNoChange;
+  }
+
+  // NodeManagement never takes part in a binding
+  if (FEATURE_GET_TYPE(FEATURE_OBJECT(server_feature)) == kFeatureTypeTypeNodeManagement) {
+    return kEebusErrorNoChange;
+  }
+
   if (data->server_feature_type != NULL) {
     if (!FeatureParametersMatch(FEATURE(server_feature), kRoleTypeServer, *data->server_feature_type)) {
       return kEebusErrorNoChange;
     }
+  }
 
-    if (!FeatureParametersMatch(FEATURE(client_feature), kRoleTypeClient, *data->server_feature_type)) {
-      return kEebusErrorNoChange;
-    }
+  // Only the client's role is checked: a client may announce any feature type, including an unknown one
+  const RoleType client_role = FEATURE_GET_ROLE(FEATURE_OBJECT(client_feature));
+  if ((client_role != kRoleTypeClient) && (client_role != kRoleTypeSpecial)) {
+    return kEebusErrorNoChange;
   }
 
   // A local feature can only have one remote binding
@@ -270,8 +281,10 @@ EebusError AddBindingEntries(
   for (size_t i = 0; i < FeatureLinkContainerGetSize(&self->binding_entries); ++i) {
     const FeatureLink* const binding = FeatureLinkContainerGetElement(&self->binding_entries, i);
     if (FeatureLinkRemoteDeviceMatch(binding, device_remote)) {
-      binding_entry[i] = CreateBindingEntryData(binding);
-      if (binding_entry[i] == NULL) {
+      // Indexed by the entries kept so far, as the buffer is sized for this device's alone
+      const size_t at = binding_data->binding_entry_size;
+      binding_entry[at] = CreateBindingEntryData(binding);
+      if (binding_entry[at] == NULL) {
         return kEebusErrorMemoryAllocate;
       }
 

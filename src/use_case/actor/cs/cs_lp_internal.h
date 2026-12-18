@@ -82,6 +82,13 @@ struct CsLpUseCase {
 
 void RemoveDeviceDiagnosisClient(CsLpUseCase* self);
 
+/**
+ * @brief Entity holding the DeviceDiagnosis client feature that receives the Energy Guard's heartbeat
+ * @param[in] self The use case
+ * @return The use case entity, which also holds the server features
+ */
+EntityLocalObject* CsLpGetHeartbeatClientEntity(const CsLpUseCase* self);
+
 EebusError
 CsLpGetLimitId(const CsLpUseCase* self, LoadControlServer* load_control_server, LoadControlLimitIdType* limit_id);
 

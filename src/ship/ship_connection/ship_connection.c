@@ -17,6 +17,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 #include <time.h>
 
 #include "src/common/array_util.h"
@@ -63,6 +64,7 @@ static void AbortPendingHandshake(ShipConnectionObject* self);
 static SmeState GetState(ShipConnectionObject* self, EebusError* err);
 static uint32_t GetPendingWaitingMs(ShipConnectionObject* self);
 static void ShipConnectionTimeoutCallback(void* timer_data);
+static void ShipConnectionSpineInitialTimeoutCallback(void* ctx);
 
 static const ShipConnectionInterface ship_connection_methods = {
     .data_writer_interface =
@@ -109,6 +111,8 @@ void ShipConnectionConstruct(
   self->wait_for_ready_timer             = EebusTimerCreate(ShipConnectionTimeoutCallback, self);
   self->send_prolongation_request_timer  = EebusTimerCreate(ShipConnectionTimeoutCallback, self);
   self->prolongation_request_reply_timer = EebusTimerCreate(ShipConnectionTimeoutCallback, self);
+  self->spine_initial_timer              = EebusTimerCreate(ShipConnectionSpineInitialTimeoutCallback, self);
+  self->spine_data_received              = false;
 
   self->last_received_waiting_value = 0;
   self->trust_decision              = kShipConnectionTrustDecisionNone;
@@ -177,6 +181,9 @@ void Destruct(DataWriterObject* self) {
 
   EebusTimerDelete(sc->prolongation_request_reply_timer);
   sc->prolongation_request_reply_timer = NULL;
+
+  EebusTimerDelete(sc->spine_initial_timer);
+  sc->spine_initial_timer = NULL;
 
   EebusQueueDelete(sc->msg_queue);
   sc->msg_queue = NULL;
@@ -247,6 +254,12 @@ EebusError Start(ShipConnectionObject* self, WebsocketCreatorObject* websocket_c
 
 void Stop(ShipConnectionObject* self) {
   ShipConnection* const sc = SHIP_CONNECTION(self);
+
+  // SHIP 13.4.7: a session in data exchange is ended with an announcement, so the
+  // peer learns the connection was removed rather than seeing the socket drop
+  if (GetState(self, NULL) == kDataExchange) {
+    SHIP_CONNECTION_CLOSE_CONNECTION(self, true, 0, kShipCloseReasonRemovedConnection);
+  }
 
   sc->cancel = true;
 
@@ -350,6 +363,7 @@ void CloseConnection(ShipConnectionObject* self, bool safe, int32_t code, const 
 
   EEBUS_TIMER_STOP(sc->wait_for_ready_timer);
   EEBUS_TIMER_STOP(sc->prolongation_request_reply_timer);
+  EEBUS_TIMER_STOP(sc->spine_initial_timer);
   EEBUS_TIMER_STOP(sc->send_prolongation_request_timer);
 
   // handshake is completed if approved or aborted
@@ -359,17 +373,22 @@ void CloseConnection(ShipConnectionObject* self, bool safe, int32_t code, const 
 
   // this may not be used for Connection Data Exchange is entered!
   if (safe && state == kDataExchange) {
-    // SHIP 13.4.7: Connection Termination Announce
-    const ConnectionClose sme_close = {
-        .phase  = kConnectionClosePhaseTypeAnnounce,
-        .reason = reason,
+    // SHIP 13.4.7: Connection Termination Announce. The reason is an enumeration on
+    // the wire, so free-text reasons from internal callers are reported as unspecific.
+    const bool removed = (reason != NULL) && (strcmp(reason, kShipCloseReasonRemovedConnection) == 0);
+
+    ConnectionClose sme_close = {
+        .phase        = kConnectionClosePhaseTypeAnnounce,
+        .max_time_val = kShipCloseMaxTimeMs,
+        .reason       = removed ? kShipCloseReasonRemovedConnection : kShipCloseReasonUnspecific,
     };
+    sme_close.max_time = &sme_close.max_time_val;
 
     ShipConnectionSerializeAndSendMessage(sc, &sme_close, kSmeClose);
     // TODO: Instead of sleeping unconditionally, dequeue messages here and wait
     // for kConnectionClosePhaseTypeConfirm (via DataExchangeHandleClose) with a
-    // 500ms timeout, closing immediately on Confirm or on timeout expiry.
-    EebusThreadUsleep(500000);  // Wait 0.5s for the message to be sent
+    // maxTime timeout, closing immediately on Confirm or on timeout expiry.
+    EebusThreadUsleep(kShipCloseMaxTimeMs * 1000);  // Announced maxTime for the peer's confirm
     WEBSOCKET_CLOSE(sc->websocket, 4001, "close");
   } else {
     WEBSOCKET_CLOSE(sc->websocket, (code != 0) ? code : 4001, reason);
@@ -444,12 +463,21 @@ void ShipConnectionWebsocketCallback(WebsocketCallbackType type, const void* in,
   } else if (type == kWebsocketCallbackTypeClose) {
     static const ShipConnectionQueueMessage close_msg = {.type = kShipConnectionQueueMsgTypeWebsocketClose};
     EEBUS_QUEUE_SEND(sc->msg_queue, &close_msg, kTimeoutInfinite);
+  } else if (type == kWebsocketCallbackTypeConnected) {
+    static const ShipConnectionQueueMessage connected_msg = {.type = kShipConnectionQueueMsgTypeWebsocketConnected};
+    EEBUS_QUEUE_SEND(sc->msg_queue, &connected_msg, kTimeoutInfinite);
   }
 }
 
 void ShipConnectionTimeoutCallback(void* ctx) {
   ShipConnection* const sc             = (ShipConnection*)ctx;
   ShipConnectionQueueMessage queue_msg = {.type = kShipConnectionQueueMsgTypeTimeout};
+  EEBUS_QUEUE_SEND(sc->msg_queue, &queue_msg, kTimeoutInfinite);
+}
+
+void ShipConnectionSpineInitialTimeoutCallback(void* ctx) {
+  ShipConnection* const sc             = (ShipConnection*)ctx;
+  ShipConnectionQueueMessage queue_msg = {.type = kShipConnectionQueueMsgTypeSpineInitialTimeout};
   EEBUS_QUEUE_SEND(sc->msg_queue, &queue_msg, kTimeoutInfinite);
 }
 
@@ -506,8 +534,9 @@ EebusError ShipConnectionSend(ShipConnection* self, const MessageBuffer* buf) {
 // Waits for the next connection-thread message, filtering out trust decisions
 // that raced the handshake (see ShipConnectionPostTrustDecision()). The timer
 // bounds the whole wait, not a single queue read, so it keeps running across
-// loop iterations. On kEebusErrorOk, either *out_msg holds the next message to
-// interpret, or self->trust_decision has been set and *out_msg is stale.
+// loop iterations; it restarts only when the connection becomes established.
+// On kEebusErrorOk, either *out_msg holds the next message to interpret, or
+// self->trust_decision has been set and *out_msg is stale.
 static EebusError
 ShipConnectionWaitForMessage(ShipConnection* self, uint32_t timeout, ShipConnectionQueueMessage* out_msg) {
   EEBUS_TIMER_START(self->wait_for_ready_timer, timeout, false);
@@ -521,6 +550,14 @@ ShipConnectionWaitForMessage(ShipConnection* self, uint32_t timeout, ShipConnect
 
     if (queue_recv_ret != kEebusErrorOk) {
       break;
+    }
+
+    // SHIP 13.4.3: the CMI process, and so CmiTimeout, begins once the connection is
+    // established. A dialing client waits from the dial until then, so the wait restarts
+    // when the websocket reports its connection established.
+    if (out_msg->type == kShipConnectionQueueMsgTypeWebsocketConnected) {
+      EEBUS_TIMER_START(self->wait_for_ready_timer, timeout, false);
+      continue;
     }
 
     const bool is_trust_decision = (out_msg->type == kShipConnectionQueueMsgTypeTrustGranted)
@@ -679,7 +716,13 @@ void SmeHelloStateCommonUpdateHelloMessageSendProcedure(ShipConnection* self, co
     remaining_time = EEBUS_TIMER_GET_REMAINING_TIME(self->wait_for_ready_timer);
   }
 
-  if (SmeHelloStateSendHelloMsg(self, msg->phase, remaining_time, false) != kEebusErrorOk) {
+  (void)msg;
+
+  // SHIP 13.4.4.1.3: the update announces the local phase, not the peer's one
+  const ConnectionHelloPhase local_phase
+      = (self->sme_state == kSmeHelloStateReadyListen) ? kConnectionHelloPhaseReady : kConnectionHelloPhasePending;
+
+  if (SmeHelloStateSendHelloMsg(self, local_phase, remaining_time, false) != kEebusErrorOk) {
     ShipConnectionSetSmeState(self, kSmeHelloStateAbort);
   }
 }
@@ -742,7 +785,7 @@ void SmeHelloReadyStateEvaluateReceivedHelloMessage(ShipConnection* self) {
 }
 
 void SmeHelloStateReadyListen(ShipConnection* self) {
-  const EebusError error = ShipConnectionReceive(self, &self->msg, tHelloInit);
+  const EebusError error = ShipConnectionReceive(self, &self->msg, tHelloInit + tHelloReadyMargin);
 
   switch (error) {
     case kEebusErrorOk: {
@@ -1210,6 +1253,9 @@ void SmeStateApproved(ShipConnection* self) {
   self->data_reader
       = INFO_PROVIDER_SETUP_REMOTE_DEVICE(self->info_provider, self->remote_ski, DATA_WRITER_OBJECT(self));
   EEBUS_TIMER_STOP(self->wait_for_ready_timer);
+  if (!self->spine_data_received) {
+    EEBUS_TIMER_START(self->spine_initial_timer, tSpineInitialTimeout, false);
+  }
   ShipConnectionSetSmeState(self, kDataExchange);
 }
 
@@ -1234,6 +1280,7 @@ EebusError DataExchangeHandleClose(ShipConnection* self, const ConnectionClose* 
   EEBUS_TIMER_STOP(self->wait_for_ready_timer);
   EEBUS_TIMER_STOP(self->send_prolongation_request_timer);
   EEBUS_TIMER_STOP(self->prolongation_request_reply_timer);
+  EEBUS_TIMER_STOP(self->spine_initial_timer);
   self->cancel        = true;
   self->shutdown_once = true;
   INFO_PROVIDER_HANDLE_CONNECTION_CLOSED(self->info_provider, SHIP_CONNECTION_OBJECT(self), true);
@@ -1254,6 +1301,10 @@ EebusError DataExchangeHandleReceive(ShipConnection* self, const MessageBuffer* 
     Data* const data = (Data*)SHIP_MESSAGE_DESERIALIZE_GET_VALUE(deserialize);
 
     if (data != NULL) {
+      if (!self->spine_data_received) {
+        self->spine_data_received = true;
+        EEBUS_TIMER_STOP(self->spine_initial_timer);
+      }
       // Pass the payload to the SPINE read handler
       SHIP_CONNECTION_DEBUG_PRINTF("Recv:    %s\n", (const char*)data->payload.data);
       DATA_READER_HANDLE_MESSAGE(self->data_reader, &data->payload);
@@ -1321,6 +1372,14 @@ EebusError DataExchangeHandle(ShipConnection* self) {
   } else if (queue_msg.type == kShipConnectionQueueMsgTypeTimeout) {
     SHIP_CONNECTION_DEBUG_PRINTF("%s(), timed out\n", __func__);
     return kEebusErrorCommunication;
+  } else if (queue_msg.type == kShipConnectionQueueMsgTypeSpineInitialTimeout) {
+    if (self->spine_data_received) {
+      return kEebusErrorOk;
+    }
+
+    SHIP_CONNECTION_DEBUG_PRINTF("%s(), no SPINE data from peer, closing\n", __func__);
+    SHIP_CONNECTION_CLOSE_CONNECTION(self, true, 0, kShipCloseReasonUnspecific);
+    return kEebusErrorOk;
   } else if (queue_msg.type == kShipConnectionQueueMsgTypeWebsocketClose) {
     SHIP_CONNECTION_CLOSE_CONNECTION(self, true, 0, NULL);
     return kEebusErrorCommunicationEnd;

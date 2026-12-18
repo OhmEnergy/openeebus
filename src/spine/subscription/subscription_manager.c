@@ -111,18 +111,25 @@ EebusError AddSubscription(
   FeatureRemoteObject* const client_feature
       = DEVICE_REMOTE_GET_FEATURE_WITH_ADDRESS(remote_device, data->client_address);
 
+  if ((server_feature == NULL) || (client_feature == NULL)) {
+    return kEebusErrorNoChange;
+  }
+
   if (data->server_feature_type != NULL) {
     if (!FeatureParametersMatch(FEATURE(server_feature), kRoleTypeServer, *data->server_feature_type)) {
       return kEebusErrorNoChange;
     }
-
-    if (!FeatureParametersMatch(FEATURE(client_feature), kRoleTypeClient, *data->server_feature_type)) {
-      return kEebusErrorNoChange;
-    }
   }
 
-  if (FeatureLinkContainerFind(&sm->subscription_entries, data->server_address, data->client_address) != NULL) {
+  // Only the client's role is checked: a client may announce any feature type, including an unknown one
+  const RoleType client_role = FEATURE_GET_ROLE(FEATURE_OBJECT(client_feature));
+  if ((client_role != kRoleTypeClient) && (client_role != kRoleTypeSpecial)) {
     return kEebusErrorNoChange;
+  }
+
+  // Repeating an existing subscription is accepted without adding it twice
+  if (FeatureLinkContainerFind(&sm->subscription_entries, data->server_address, data->client_address) != NULL) {
+    return kEebusErrorOk;
   }
 
   FeatureLinkContainerAdd(&sm->subscription_entries, GetNextSubscriptionId(sm), server_feature, client_feature);
@@ -283,8 +290,10 @@ EebusError AddSubscriptionEntries(
   for (size_t i = 0; i < FeatureLinkContainerGetSize(&self->subscription_entries); ++i) {
     const FeatureLink* const se = FeatureLinkContainerGetElement(&self->subscription_entries, i);
     if (FeatureLinkRemoteDeviceMatch(se, device_remote)) {
-      subscription_entry[i] = CreateSubscriptionEntryData(se);
-      if (subscription_entry[i] == NULL) {
+      // Indexed by the entries kept so far, as the buffer is sized for this device's alone
+      const size_t at = subscription_data->subscription_entry_size;
+      subscription_entry[at] = CreateSubscriptionEntryData(se);
+      if (subscription_entry[at] == NULL) {
         return kEebusErrorMemoryAllocate;
       }
 

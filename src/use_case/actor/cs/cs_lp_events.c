@@ -34,11 +34,9 @@ static void OnHeartbeat(const CsLpUseCase* self, const EventPayload* payload);
 static void OnDataChange(CsLpUseCase* self, const EventPayload* payload);
 
 void AddDeviceDiagnosisClient(CsLpUseCase* self, EntityRemoteObject* remote_entity) {
-  EntityLocalObject* const local_entity = USE_CASE(self)->local_entity;
-
   RemoveDeviceDiagnosisClient(self);
 
-  self->heartbeat_diag_client = DeviceDiagnosisClientCreate(local_entity, remote_entity);
+  self->heartbeat_diag_client = DeviceDiagnosisClientCreate(CsLpGetHeartbeatClientEntity(self), remote_entity);
   if (self->heartbeat_diag_client != NULL) {
     FeatureInfoClient* const f = &self->heartbeat_diag_client->feature_info_client;
     if (!HasSubscription(f)) {

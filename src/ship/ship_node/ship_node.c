@@ -19,6 +19,7 @@
 
 #include "node_connection_container.h"
 #include "node_connection_internal.h"
+#include "ship_node_config.h"
 #include "ship_node_internal.h"
 #include "src/common/eebus_arguments.h"
 #include "src/common/eebus_device_info.h"
@@ -26,6 +27,7 @@
 #include "src/common/eebus_mutex/eebus_mutex.h"
 #include "src/common/eebus_queue/eebus_queue.h"
 #include "src/common/eebus_thread/eebus_thread.h"
+#include "src/common/eebus_timer/eebus_timer.h"
 #include "src/common/service_details.h"
 #include "src/common/string_util.h"
 #include "src/common/vector.h"
@@ -62,7 +64,17 @@ enum ShipNodeQueueMsgType {
   kShipNodeQueueMsgTypePromoteFingerprint,
   kShipNodeQueueMsgTypeApprovePendingSki,
   kShipNodeQueueMsgTypeRevokePairingFingerprint,
+  kShipNodeQueueMsgTypeCloseDoubleConnection,
+  kShipNodeQueueMsgTypeDoubleConnectionTimeout,
+  kShipNodeQueueMsgTypeDialSlotFree,
+  kShipNodeQueueMsgTypeDialIntervalEnd,
 };
+
+/**
+ * SHIP 12.2.3: how long the node with the smaller SKI waits for the peer to
+ * close one of two connections before it closes the older one itself.
+ */
+static const uint32_t kDoubleConnectionTimeoutMs = 3000;
 
 typedef enum ShipNodeQueueMsgType ShipNodeQueueMsgType;
 
@@ -164,6 +176,11 @@ ShipNodeOnWebsocketServerConnectionCallback(const char* ski, WebsocketCreatorObj
 static bool ShipNodeIsClientSupported(ShipNode* self);
 static bool ShipNodeIsServerSupported(ShipNode* self);
 static void ShipNodeRetryTimerCallback(void* ctx);
+static void ShipNodeDoubleConnectionTimerCallback(void* ctx);
+static void ShipNodeResolveDoubleConnection(ShipNode* self, const char* remote_ski, ShipConnectionObject* older);
+static void ShipNodeCloseDoubleConnection(ShipNode* self, ShipConnectionObject* sc);
+static void ShipNodeCloseAllDoubleConnections(ShipNode* self);
+static void ShipNodeConnectDeferredPeers(ShipNode* self);
 
 static void ShipNodeQueueMsgDeallocator(void* msg) {
   if (msg == NULL) {
@@ -202,6 +219,31 @@ static void ShipNodeRetryTimerCallback(void* ctx) {
   EEBUS_QUEUE_SEND(sn->msg_queue, &queue_msg, kTimeoutInfinite);
 }
 
+static void ShipNodeDoubleConnectionTimerCallback(void* ctx) {
+  ShipNode* const sn = (ShipNode*)ctx;
+  if (sn->cancel) {
+    return;
+  }
+
+  ShipNodeQueueMessage queue_msg = {.type = kShipNodeQueueMsgTypeDoubleConnectionTimeout};
+  EEBUS_QUEUE_SEND(sn->msg_queue, &queue_msg, kTimeoutInfinite);
+}
+
+static void ShipNodePostDialSlotFree(ShipNode* sn) {
+  ShipNodeQueueMessage queue_msg = {.type = kShipNodeQueueMsgTypeDialSlotFree};
+  EEBUS_QUEUE_SEND(sn->msg_queue, &queue_msg, kTimeoutInfinite);
+}
+
+static void ShipNodeDialIntervalTimerCallback(void* ctx) {
+  ShipNode* const sn = (ShipNode*)ctx;
+  if (sn->cancel) {
+    return;
+  }
+
+  ShipNodeQueueMessage queue_msg = {.type = kShipNodeQueueMsgTypeDialIntervalEnd};
+  EEBUS_QUEUE_SEND(sn->msg_queue, &queue_msg, kTimeoutInfinite);
+}
+
 void ShipNodeConstruct(
     ShipNode* self,
     const char* ski,
@@ -225,6 +267,7 @@ void ShipNodeConstruct(
 
   self->mdns_entries          = VectorCreateWithDeallocator(MdnsEntryDeallocator);
   self->mutex                 = EebusMutexCreate();
+  self->remote_device_mutex   = EebusMutexCreate();
   self->search_for_remote_ski = false;
   self->cancel                = false;
   self->next_approval_id      = 0;
@@ -236,6 +279,11 @@ void ShipNodeConstruct(
   self->ship_node_reader      = ship_node_reader;
   self->tsl_certificate       = tsl_certificate;
   self->local_service_details = local_service_details;
+
+  self->local_ski               = StringCopy(ski);
+  self->double_connection_timer = EebusTimerCreate(ShipNodeDoubleConnectionTimerCallback, self);
+  self->dial_interval_timer     = EebusTimerCreate(ShipNodeDialIntervalTimerCallback, self);
+  self->dial_interval_running   = false;
 
   self->ship_pairing = ShipPairingCreate(local_service_details->ship_id, tsl_certificate);
   if (self->ship_pairing != NULL) {
@@ -293,6 +341,21 @@ void Destruct(InfoProviderObject* self) {
   StringDelete(sn->remote_fingerprint);
   sn->remote_fingerprint = NULL;
 
+  if (sn->double_connection_timer != NULL) {
+    EEBUS_TIMER_STOP(sn->double_connection_timer);
+    EebusTimerDelete(sn->double_connection_timer);
+    sn->double_connection_timer = NULL;
+  }
+
+  if (sn->dial_interval_timer != NULL) {
+    EEBUS_TIMER_STOP(sn->dial_interval_timer);
+    EebusTimerDelete(sn->dial_interval_timer);
+    sn->dial_interval_timer = NULL;
+  }
+
+  StringDelete(sn->local_ski);
+  sn->local_ski = NULL;
+
   if (sn->mdns != NULL) {
     SHIP_MDNS_DESTRUCT(sn->mdns);
     EEBUS_FREE(sn->mdns);
@@ -309,6 +372,9 @@ void Destruct(InfoProviderObject* self) {
   EebusMutexDelete(sn->mutex);
   sn->mutex = NULL;
 
+  EebusMutexDelete(sn->remote_device_mutex);
+  sn->remote_device_mutex = NULL;
+
   if (sn->http_server != NULL) {
     HttpServerDelete(sn->http_server);
     sn->http_server = NULL;
@@ -316,8 +382,14 @@ void Destruct(InfoProviderObject* self) {
 
   // Stop and delete every active connection before releasing the table
   for (size_t i = 0; i < NODE_CONNECTION_CONTAINER_GET_SIZE(sn->connections); ++i) {
-    NodeConnectionObject* nc = NODE_CONNECTION_CONTAINER_GET_WITH_INDEX(sn->connections, i);
-    ShipConnectionObject* sc = NODE_CONNECTION_RELEASE_SHIP_CONNECTION(nc);
+    NodeConnectionObject* nc    = NODE_CONNECTION_CONTAINER_GET_WITH_INDEX(sn->connections, i);
+    ShipConnectionObject* older = NODE_CONNECTION_RELEASE_SUPERSEDED_CONNECTION(nc);
+    ShipConnectionObject* sc    = NODE_CONNECTION_RELEASE_SHIP_CONNECTION(nc);
+    if (older != NULL) {
+      SHIP_CONNECTION_STOP(older);
+      ShipConnectionDelete(older);
+    }
+
     if (sc != NULL) {
       SHIP_CONNECTION_STOP(sc);
       ShipConnectionDelete(sc);
@@ -412,6 +484,34 @@ static void ShipNodeDiscardPendingTrust(ShipNode* self, ShipConnectionObject* sc
   EEBUS_MUTEX_UNLOCK(self->mutex);
 }
 
+// A peer has one SPINE remote device, owned by the connection that set it up
+// last. The close of any other connection to the peer leaves it in place, as
+// the owner still delivers data to its data reader. Without a recorded owner
+// the decision of the caller stands.
+static void ShipNodeNotifyDisconnected(ShipNode* self, const ShipConnectionObject* sc, const char* ski, bool notify) {
+  EEBUS_MUTEX_LOCK(self->remote_device_mutex);
+  EEBUS_MUTEX_LOCK(self->mutex);
+  NodeConnectionObject* const nc
+      = (ski == NULL) ? NULL : NODE_CONNECTION_CONTAINER_FIND_WITH_SKI(self->connections, ski);
+  if (nc != NULL) {
+    NodeConnection* const peer = NODE_CONNECTION(nc);
+    if (peer->device_writer == DATA_WRITER_OBJECT(sc)) {
+      peer->device_writer = NULL;
+      notify              = true;
+    } else if (peer->device_writer != NULL) {
+      notify = false;
+    }
+  }
+
+  EEBUS_MUTEX_UNLOCK(self->mutex);
+
+  if (notify) {
+    SHIP_NODE_READER_ON_REMOTE_SKI_DISCONNECTED(self->ship_node_reader, ski);
+  }
+
+  EEBUS_MUTEX_UNLOCK(self->remote_device_mutex);
+}
+
 void CloseShipConnection(ShipNode* self, ShipConnectionObject* sc, bool had_error) {
   UNUSED(had_error);
 
@@ -423,18 +523,37 @@ void CloseShipConnection(ShipNode* self, ShipConnectionObject* sc, bool had_erro
   // pointers from a double-close event on a superseded connection.
   EEBUS_MUTEX_LOCK(self->mutex);
 
-  char* ski                = NULL;
-  uint32_t retry_delay     = 0;
-  bool discard             = false;
-  NodeConnectionObject* nc = NODE_CONNECTION_CONTAINER_FIND_WITH_SHIP_CONNECTION(self->connections, sc);
+  char* ski                   = NULL;
+  uint32_t retry_delay        = 0;
+  bool discard                = false;
+  bool reconnect              = false;
+  bool notify_disconnected    = true;
+  ShipConnectionObject* older = NULL;
+  NodeConnectionObject* nc    = NODE_CONNECTION_CONTAINER_FIND_WITH_SHIP_CONNECTION(self->connections, sc);
   if (nc != NULL) {
-    discard     = NODE_CONNECTION(nc)->provisional && !NODE_CONNECTION(nc)->is_trusted;
-    ski         = StringCopy(NODE_CONNECTION_GET_SKI(nc));
-    retry_delay = NODE_CONNECTION_ON_CONNECTION_CLOSED(nc);
-    if (discard) {
-      NODE_CONNECTION_CONTAINER_REMOVE_WITH_SKI(self->connections, NODE_CONNECTION_GET_SKI(nc));
-    } else if (!self->cancel && (retry_delay > 0)) {
-      NODE_CONNECTION_SCHEDULE_RETRY(nc, retry_delay);
+    NodeConnection* const peer  = NODE_CONNECTION(nc);
+    const bool superseded_lives = !peer->handshake_complete || NodeConnectionIsSupersededDialPending(peer);
+    ski                         = StringCopy(NODE_CONNECTION_GET_SKI(nc));
+    if (peer->superseded == sc) {
+      // One of two connections to the peer closed and the other carries on. Its
+      // remote device goes only if it had one and the other has none yet.
+      notify_disconnected = peer->superseded_handshake_complete && !peer->handshake_complete;
+      NODE_CONNECTION_RELEASE_SUPERSEDED_CONNECTION(nc);
+    } else if ((peer->superseded != NULL) && superseded_lives) {
+      // The current connection closed before data exchange, or while the dial
+      // set aside is still unanswered: the connection set aside carries on.
+      notify_disconnected = peer->handshake_complete;
+      NODE_CONNECTION_RESTORE_SUPERSEDED_CONNECTION(nc);
+    } else {
+      older       = NODE_CONNECTION_RELEASE_SUPERSEDED_CONNECTION(nc);
+      discard     = peer->provisional && !peer->is_trusted;
+      retry_delay = NODE_CONNECTION_ON_CONNECTION_CLOSED(nc);
+      reconnect   = !self->cancel && !discard && (retry_delay == 0);
+      if (discard) {
+        NODE_CONNECTION_CONTAINER_REMOVE_WITH_SKI(self->connections, NODE_CONNECTION_GET_SKI(nc));
+      } else if (!self->cancel && (retry_delay > 0)) {
+        NODE_CONNECTION_SCHEDULE_RETRY(nc, retry_delay);
+      }
     }
   }
 
@@ -442,13 +561,24 @@ void CloseShipConnection(ShipNode* self, ShipConnectionObject* sc, bool had_erro
 
   if (nc != NULL) {
     SHIP_CONNECTION_STOP(sc);
-    SHIP_NODE_DEBUG_PRINTF("%s(), connection closed\n", __func__);
-    SHIP_NODE_READER_ON_REMOTE_SKI_DISCONNECTED(self->ship_node_reader, ski);
-    ShipConnectionDelete(sc);
+    if (older != NULL) {
+      // The peer stays trusted, so the close gives no reason rather than the
+      // removed connection a stop announces.
+      SHIP_CONNECTION_CLOSE_CONNECTION(older, true, 0, kShipCloseReasonUnspecific);
+      SHIP_CONNECTION_STOP(older);
+    }
 
-    if (!self->cancel && !discard && (retry_delay == 0) && (ski != NULL)) {
+    SHIP_NODE_DEBUG_PRINTF("%s(), connection closed\n", __func__);
+    ShipNodeNotifyDisconnected(self, sc, ski, notify_disconnected);
+
+    ShipConnectionDelete(sc);
+    ShipConnectionDelete(older);
+
+    if (reconnect && (ski != NULL)) {
       ShipNodeConnectToPendingSki(self, ski);
     }
+
+    ShipNodeConnectDeferredPeers(self);
   }
   StringDelete(ski);
   // else: orphaned/double close — sc must NOT be dereferenced
@@ -478,7 +608,7 @@ void HandleConnectionClosed(InfoProviderObject* self, ShipConnectionObject* sc, 
   EEBUS_MUTEX_LOCK(sn->mutex);
   NodeConnectionObject* nc    = NODE_CONNECTION_CONTAINER_FIND_WITH_SHIP_CONNECTION(sn->connections, sc);
   bool current_pairing_closed = false;
-  if (nc != NULL) {
+  if ((nc != NULL) && (NODE_CONNECTION(nc)->connection == sc)) {
     current_pairing_closed
         = NODE_CONNECTION(nc)->handshake_complete && ShipNodeIsCurrentPairingPeer(sn, NODE_CONNECTION(nc));
     NODE_CONNECTION(nc)->pending_approval_id = 0;
@@ -518,18 +648,94 @@ bool IsWaitingForTrustAllowed(InfoProviderObject* self, const char* ski) {
   return SHIP_NODE_READER_IS_WAITING_FOR_TRUST_ALLOWED(sn->ship_node_reader, ski);
 }
 
+// Caller holds the node mutex. A state report carries only the SKI, so the
+// connection that reached data exchange is told apart by the states of both.
+static bool ShipNodeIsSupersededInDataExchange(const NodeConnection* peer) {
+  if ((peer->superseded == NULL) || peer->superseded_handshake_complete
+      || (SHIP_CONNECTION_GET_SHIP_STATE(peer->superseded, NULL) != kDataExchange)) {
+    return false;
+  }
+
+  return (peer->connection == NULL) || peer->handshake_complete
+         || (SHIP_CONNECTION_GET_SHIP_STATE(peer->connection, NULL) != kDataExchange);
+}
+
+// Runs on the connection thread of a dialled connection once the peer answered
+// its CMI message, which follows the TLS handshake. A peer may order the
+// connections by when they reach its WebSocket or SME layer rather than by TLS
+// completion, so an incoming connection accepted while the dial is unanswered
+// is resolved here: the dial is then the most recent connection for both nodes.
+static void ShipNodeOnClientConnectionEstablished(ShipNode* self, const char* ski) {
+  ShipConnectionObject* older = NULL;
+  bool dial_answered          = false;
+
+  EEBUS_MUTEX_LOCK(self->mutex);
+  NodeConnectionObject* nc = NODE_CONNECTION_CONTAINER_FIND_WITH_SKI(self->connections, ski);
+  if (nc != NULL) {
+    NodeConnection* const peer = NODE_CONNECTION(nc);
+    dial_answered              = peer->dial_in_flight;
+    peer->dial_in_flight       = false;
+    if ((peer->dialed_connection != NULL) && (peer->superseded == peer->dialed_connection)) {
+      NODE_CONNECTION_SWAP_SUPERSEDED_CONNECTION(nc);
+    }
+
+    if ((peer->dialed_connection != NULL) && (peer->connection == peer->dialed_connection)) {
+      older = peer->superseded;
+    }
+  }
+
+  EEBUS_MUTEX_UNLOCK(self->mutex);
+
+  if (older != NULL) {
+    ShipNodeResolveDoubleConnection(self, ski, older);
+  }
+
+  if (dial_answered) {
+    ShipNodePostDialSlotFree(self);
+  }
+}
+
+// Runs on the connection thread of an incoming connection once the peer sent
+// its CMI message, which follows the TLS handshake and the WebSocket upgrade.
+// An incoming connection that set another connection to the peer aside is the
+// most recent one from here on, so the older one is resolved now (SHIP 12.2.3).
+static void ShipNodeOnIncomingConnectionEstablished(ShipNode* self, const char* ski) {
+  ShipConnectionObject* older = NULL;
+
+  EEBUS_MUTEX_LOCK(self->mutex);
+  NodeConnectionObject* nc = NODE_CONNECTION_CONTAINER_FIND_WITH_SKI(self->connections, ski);
+  if ((nc != NULL) && NodeConnectionIsIncomingDoublePending(NODE_CONNECTION(nc))) {
+    NODE_CONNECTION(nc)->incoming_double_pending = false;
+    older                                        = NODE_CONNECTION(nc)->superseded;
+  }
+
+  EEBUS_MUTEX_UNLOCK(self->mutex);
+
+  if (older != NULL) {
+    ShipNodeResolveDoubleConnection(self, ski, older);
+  }
+}
+
 void HandleShipStateUpdate(InfoProviderObject* self, const char* ski, SmeState state, const char* err) {
   UNUSED(err);
   ShipNode* const sn = SHIP_NODE(self);
 
   SHIP_NODE_READER_ON_SHIP_STATE_UPDATE(sn->ship_node_reader, ski, state);
 
+  if (state == kCmiStateClientEvaluate) {
+    ShipNodeOnClientConnectionEstablished(sn, ski);
+  } else if (state == kCmiStateServerEvaluate) {
+    ShipNodeOnIncomingConnectionEstablished(sn, ski);
+  }
+
   if (state == kDataExchange) {
     bool just_completed            = false;
     bool current_pairing_connected = false;
     EEBUS_MUTEX_LOCK(sn->mutex);
     NodeConnectionObject* nc = NODE_CONNECTION_CONTAINER_FIND_WITH_SKI(sn->connections, ski);
-    if (nc != NULL) {
+    if ((nc != NULL) && ShipNodeIsSupersededInDataExchange(NODE_CONNECTION(nc))) {
+      NODE_CONNECTION(nc)->superseded_handshake_complete = true;
+    } else if (nc != NULL) {
       just_completed            = NODE_CONNECTION_ON_HANDSHAKE_COMPLETE(nc);
       current_pairing_connected = just_completed && ShipNodeIsCurrentPairingPeer(sn, NODE_CONNECTION(nc));
     }
@@ -547,10 +753,23 @@ void HandleShipStateUpdate(InfoProviderObject* self, const char* ski, SmeState s
   }
 }
 
+// Setting up a remote device replaces the one the peer had, whichever of its
+// connections set that up, see ShipNodeNotifyDisconnected().
 DataReaderObject* SetupRemoteDevice(InfoProviderObject* self, const char* ski, DataWriterObject* data_writer) {
-  const ShipNode* const sn = SHIP_NODE(self);
+  ShipNode* const sn = SHIP_NODE(self);
 
-  return SHIP_NODE_READER_SETUP_REMOTE_DEVICE(sn->ship_node_reader, ski, data_writer);
+  EEBUS_MUTEX_LOCK(sn->remote_device_mutex);
+  EEBUS_MUTEX_LOCK(sn->mutex);
+  NodeConnectionObject* const nc = NODE_CONNECTION_CONTAINER_FIND_WITH_SKI(sn->connections, ski);
+  if (nc != NULL) {
+    NODE_CONNECTION(nc)->device_writer = data_writer;
+  }
+
+  EEBUS_MUTEX_UNLOCK(sn->mutex);
+
+  DataReaderObject* const data_reader = SHIP_NODE_READER_SETUP_REMOTE_DEVICE(sn->ship_node_reader, ski, data_writer);
+  EEBUS_MUTEX_UNLOCK(sn->remote_device_mutex);
+  return data_reader;
 }
 
 ShipPairingObject* GetShipPairing(ShipNodeObject* self) {
@@ -773,6 +992,7 @@ ShipNodeRegisterPeerTrust(ShipNode* sn, const char* ship_id, const char* fingerp
   peer->is_trusted           = true;
   peer->provisional          = false;
   peer->trusted_by_pairing   = peer->trusted_by_pairing || (trust_source == kPeerTrustFromPairingRequest);
+  peer->redial_grace         = false;
   EEBUS_MUTEX_UNLOCK(sn->mutex);
 
   ShipNodeSchedulePeerConnection(sn, close_connection);
@@ -837,10 +1057,16 @@ void ShipNodeRevokePairingFingerprint(ShipNode* sn, const char* fingerprint) {
       continue;
     }
 
-    ShipConnectionObject* sc = NODE_CONNECTION_RELEASE_SHIP_CONNECTION(nc);
+    ShipConnectionObject* older = NODE_CONNECTION_RELEASE_SUPERSEDED_CONNECTION(nc);
+    ShipConnectionObject* sc    = NODE_CONNECTION_RELEASE_SHIP_CONNECTION(nc);
     // Pairing can trust a peer before its SKI is known, so remove the entry directly.
     NODE_CONNECTION_CONTAINER_REMOVE(sn->connections, nc);
     EEBUS_MUTEX_UNLOCK(sn->mutex);
+
+    if (older != NULL) {
+      SHIP_CONNECTION_STOP(older);
+      ShipConnectionDelete(older);
+    }
 
     if (sc != NULL) {
       SHIP_CONNECTION_STOP(sc);
@@ -915,8 +1141,54 @@ static bool ShipNodeFindServiceForPeer(ShipNode* self, NodeConnectionObject* nc,
   return false;
 }
 
+// Caller holds the node mutex. One dial at a time is answered or fails before
+// the next one starts, and dials start at least SHIP_NODE_DIAL_MIN_INTERVAL_MS
+// apart, so a peer that is unreachable or closes every connection costs one
+// TLS handshake per interval at most.
+static bool ShipNodeIsDialSlotBusy(ShipNode* self) {
+  if (self->dial_interval_running) {
+    return true;
+  }
+
+  for (size_t i = 0; i < NODE_CONNECTION_CONTAINER_GET_SIZE(self->connections); ++i) {
+    if (NODE_CONNECTION(NODE_CONNECTION_CONTAINER_GET_WITH_INDEX(self->connections, i))->dial_in_flight) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// Caller holds the node mutex
+static void ShipNodeStartDialInterval(ShipNode* self) {
+  static const uint32_t kDialMinIntervalMs = SHIP_NODE_DIAL_MIN_INTERVAL_MS;
+  if ((kDialMinIntervalMs == 0) || (self->dial_interval_timer == NULL)) {
+    return;
+  }
+
+  self->dial_interval_running = true;
+  EEBUS_TIMER_STOP(self->dial_interval_timer);
+  EEBUS_TIMER_START(self->dial_interval_timer, kDialMinIntervalMs, false);
+}
+
+// Caller holds the node mutex. A peer is not known until the TLS handshake of
+// its incoming connection ends, so while any incoming connection is in its
+// handshake no dial starts: it could be to the same peer, and two TLS
+// handshakes at once starve the lower-priority threads. The dial interval is
+// restarted so the deferred dials are tried again once it ends. Without a dial
+// interval there is nothing to try them again, and the dial goes ahead.
+static bool ShipNodeIsDialHeldForIncoming(ShipNode* self) {
+  if (!HttpServerIsAcceptPending(self->http_server)) {
+    return false;
+  }
+
+  ShipNodeStartDialInterval(self);
+  return self->dial_interval_running;
+}
+
 // Attempt a client connection for nc.  Must be called with mutex held;
-// nc must be non-NULL with no attempt already running.
+// nc must be non-NULL with no attempt already running. A peer that has to
+// wait for the dial slot is dialled once the slot is free.
 static void ShipNodeConnectToPendingSkiInternal(ShipNode* self, NodeConnectionObject* nc) {
   MdnsEntry found = {0};
   if (!ShipNodeFindServiceForPeer(self, nc, &found)) {
@@ -924,6 +1196,16 @@ static void ShipNodeConnectToPendingSkiInternal(ShipNode* self, NodeConnectionOb
   }
 
   NodeConnection* peer = NODE_CONNECTION(nc);
+  if (peer->redial_grace) {
+    // The retry timer dials the peer when the grace ends
+    return;
+  }
+
+  peer->dial_deferred = ShipNodeIsDialSlotBusy(self) || ShipNodeIsDialHeldForIncoming(self);
+  if (peer->dial_deferred) {
+    return;
+  }
+
   if (!SkiMatches(peer->ski, found.ski)) {
     // Discovery locates the endpoint. Its SKI is checked against the certificate
     // for bookkeeping; trust still depends on the configured fingerprint.
@@ -948,7 +1230,10 @@ static void ShipNodeConnectToPendingSkiInternal(ShipNode* self, NodeConnectionOb
 
   StringDelete((char*)uri);
 
-  NODE_CONNECTION_CLIENT_CONNECT(nc, wsc, self->local_service_details->ship_id);
+  if (NODE_CONNECTION_CLIENT_CONNECT(nc, wsc, self->local_service_details->ship_id) == kEebusErrorOk) {
+    ShipNodeStartDialInterval(self);
+  }
+
   WebsocketCreatorDelete(wsc);
 }
 
@@ -964,6 +1249,19 @@ static void ShipNodeConnectToPendingSki(ShipNode* self, const char* ski) {
   }
 
   EEBUS_MUTEX_UNLOCK(self->mutex);
+}
+
+// The retry timer of a peer ended, which also ends its redial grace
+static void ShipNodeRetryConnectionForSki(ShipNode* self, const char* ski) {
+  EEBUS_MUTEX_LOCK(self->mutex);
+  NodeConnectionObject* nc = NODE_CONNECTION_CONTAINER_FIND_WITH_SKI(self->connections, ski);
+  if (nc != NULL) {
+    NODE_CONNECTION(nc)->redial_grace = false;
+  }
+
+  EEBUS_MUTEX_UNLOCK(self->mutex);
+
+  ShipNodeConnectToPendingSki(self, ski);
 }
 
 static void ShipNodeConnectToAllPendingSkis(ShipNode* self) {
@@ -984,6 +1282,22 @@ static void ShipNodeConnectToAllPendingSkis(ShipNode* self) {
   EEBUS_MUTEX_UNLOCK(self->mutex);
 }
 
+static void ShipNodeConnectDeferredPeers(ShipNode* self) {
+  if (!ShipNodeIsClientSupported(self)) {
+    return;
+  }
+
+  EEBUS_MUTEX_LOCK(self->mutex);
+  for (size_t i = 0; i < NODE_CONNECTION_CONTAINER_GET_SIZE(self->connections); ++i) {
+    NodeConnectionObject* nc = NODE_CONNECTION_CONTAINER_GET_WITH_INDEX(self->connections, i);
+    if (NODE_CONNECTION(nc)->dial_deferred && !NODE_CONNECTION_IS_ATTEMPT_RUNNING(nc)) {
+      ShipNodeConnectToPendingSkiInternal(self, nc);
+    }
+  }
+
+  EEBUS_MUTEX_UNLOCK(self->mutex);
+}
+
 static void ShipNodeApprovePendingHandshake(ShipNode* self, ShipConnectionObject* sc, uint64_t approval_id) {
   EEBUS_MUTEX_LOCK(self->mutex);
   NodeConnectionObject* obj = NODE_CONNECTION_CONTAINER_FIND_WITH_SHIP_CONNECTION(self->connections, sc);
@@ -995,6 +1309,57 @@ static void ShipNodeApprovePendingHandshake(ShipNode* self, ShipConnectionObject
     if (ShipConnectionApprovePendingHandshakeWithToken(sc, approval_id, ShipNodeAcceptPendingTrust, self)
         != kEebusErrorOk) {
       ShipNodeDiscardPendingTrust(self, sc, approval_id);
+    }
+  }
+}
+
+// SHIP 12.2.3: of two connections to one peer, the node with the bigger SKI
+// keeps the newer one and closes the older at once. The node with the smaller
+// SKI keeps both and leaves the choice to the peer, closing the older one
+// itself only if the peer has not closed either within 3 seconds.
+static void ShipNodeResolveDoubleConnection(ShipNode* self, const char* remote_ski, ShipConnectionObject* older) {
+  if (ShipNodeHasBiggerSki(self->local_ski, remote_ski)) {
+    ShipNodeQueueMessage queue_msg = {
+        .type            = kShipNodeQueueMsgTypeCloseDoubleConnection,
+        .ship_connection = older,
+    };
+
+    EEBUS_QUEUE_SEND(self->msg_queue, &queue_msg, kTimeoutInfinite);
+  } else if (self->double_connection_timer != NULL) {
+    EEBUS_TIMER_STOP(self->double_connection_timer);
+    EEBUS_TIMER_START(self->double_connection_timer, kDoubleConnectionTimeoutMs, false);
+  }
+}
+
+// Runs on the connection loop thread, the only one that deletes connections.
+// A connection in data exchange is ended with an SME close announcement
+// (13.4.8) giving no reason, as the peer stays trusted.
+static void ShipNodeCloseDoubleConnection(ShipNode* self, ShipConnectionObject* sc) {
+  EEBUS_MUTEX_LOCK(self->mutex);
+  NodeConnectionObject* nc = NODE_CONNECTION_CONTAINER_FIND_WITH_SHIP_CONNECTION(self->connections, sc);
+  const bool superseded    = (nc != NULL) && (NODE_CONNECTION(nc)->superseded == sc);
+  EEBUS_MUTEX_UNLOCK(self->mutex);
+
+  if (superseded) {
+    SHIP_NODE_DEBUG_PRINTF("%s(), closing the older of two connections to a peer\n", __func__);
+    SHIP_CONNECTION_CLOSE_CONNECTION(sc, true, 0, kShipCloseReasonUnspecific);
+  }
+}
+
+// The peer with the bigger SKI left a double connection open for 3 seconds.
+// The older connection is closed without the WebSocket ping probe of 12.2.3.
+static void ShipNodeCloseAllDoubleConnections(ShipNode* self) {
+  EEBUS_MUTEX_LOCK(self->mutex);
+  const size_t connection_count = NODE_CONNECTION_CONTAINER_GET_SIZE(self->connections);
+  EEBUS_MUTEX_UNLOCK(self->mutex);
+  for (size_t i = 0; i < connection_count; ++i) {
+    EEBUS_MUTEX_LOCK(self->mutex);
+    NodeConnectionObject* nc = NODE_CONNECTION_CONTAINER_GET_WITH_INDEX(self->connections, i);
+    ShipConnectionObject* sc = (nc == NULL) ? NULL : NODE_CONNECTION(nc)->superseded;
+    EEBUS_MUTEX_UNLOCK(self->mutex);
+
+    if (sc != NULL) {
+      ShipNodeCloseDoubleConnection(self, sc);
     }
   }
 }
@@ -1016,25 +1381,46 @@ void* ShipNodeConnectionLoop(void* ctx) {
       CloseShipConnection(sn, queue_msg.ship_connection, queue_msg.had_error);
     } else if (queue_msg.type == kShipNodeQueueMsgTypeShipUnregisterSki) {
       ShipNodeUnregisterSki(SHIP_NODE_OBJECT(sn), queue_msg.ski);
+      ShipNodeConnectDeferredPeers(sn);
     } else if (queue_msg.type == kShipNodeQueueMsgTypeShipRegisterSki) {
       ShipNodeRegisterSki(SHIP_NODE_OBJECT(sn), queue_msg.ski, queue_msg.is_trusted);
       ShipNodeConnectToPendingSki(sn, queue_msg.ski);
     } else if (queue_msg.type == kShipNodeQueueMsgTypeShipCancelPairingSki) {
       ShipNodeCancelPairingSki(SHIP_NODE_OBJECT(sn), queue_msg.ski);
     } else if (queue_msg.type == kShipNodeQueueMsgTypeRetryConnectionForSki) {
-      ShipNodeConnectToPendingSki(sn, queue_msg.ski);
+      ShipNodeRetryConnectionForSki(sn, queue_msg.ski);
     } else if (queue_msg.type == kShipNodeQueueMsgTypePromoteFingerprint) {
       ShipNodePromoteFingerprint(sn);
     } else if (queue_msg.type == kShipNodeQueueMsgTypeApprovePendingSki) {
       ShipNodeApprovePendingHandshake(sn, queue_msg.ship_connection, queue_msg.approval_id);
     } else if (queue_msg.type == kShipNodeQueueMsgTypeRevokePairingFingerprint) {
       ShipNodeRevokePairingFingerprint(sn, queue_msg.ski);
+      ShipNodeConnectDeferredPeers(sn);
+    } else if (queue_msg.type == kShipNodeQueueMsgTypeCloseDoubleConnection) {
+      ShipNodeCloseDoubleConnection(sn, queue_msg.ship_connection);
+    } else if (queue_msg.type == kShipNodeQueueMsgTypeDoubleConnectionTimeout) {
+      ShipNodeCloseAllDoubleConnections(sn);
+    } else if (queue_msg.type == kShipNodeQueueMsgTypeDialSlotFree) {
+      ShipNodeConnectDeferredPeers(sn);
+    } else if (queue_msg.type == kShipNodeQueueMsgTypeDialIntervalEnd) {
+      EEBUS_MUTEX_LOCK(sn->mutex);
+      sn->dial_interval_running = false;
+      EEBUS_MUTEX_UNLOCK(sn->mutex);
+      ShipNodeConnectDeferredPeers(sn);
     }
 
     ShipNodeQueueMsgDeallocator(&queue_msg);
   }
 
   return NULL;
+}
+
+// Caller holds the node mutex. An incoming connection that set the current one
+// aside and then failed hands the current role back to it.
+static void ShipNodeRejectDoubleConnection(NodeConnectionObject* nc, bool double_connection) {
+  if (double_connection) {
+    NODE_CONNECTION_RESTORE_SUPERSEDED_CONNECTION(nc);
+  }
 }
 
 int ShipNodeOnWebsocketServerConnectionCallback(const char* ski, WebsocketCreatorObject* websocket_creator, void* ctx) {
@@ -1080,10 +1466,20 @@ int ShipNodeOnWebsocketServerConnectionCallback(const char* ski, WebsocketCreato
     return -1;
   }
 
+  // SHIP 12.2.3: a trusted peer may connect while another connection to it is
+  // open. The incoming connection, whose TLS handshake has just completed, is
+  // the newer one; the other is set aside until one of the two is closed. A
+  // dial set aside before the peer answered its CMI message is resolved once
+  // it is answered, see ShipNodeOnClientConnectionEstablished().
+  bool double_connection = false;
   if ((nc != NULL) && NODE_CONNECTION_IS_ATTEMPT_RUNNING(nc)) {
-    EEBUS_MUTEX_UNLOCK(sn->mutex);
-    SHIP_NODE_DEBUG_PRINTF("%s(), rejecting: already connected\n", __func__);
-    return -1;
+    if (!recognised || !NODE_CONNECTION_SUPERSEDE_CONNECTION(nc)) {
+      EEBUS_MUTEX_UNLOCK(sn->mutex);
+      SHIP_NODE_DEBUG_PRINTF("%s(), rejecting: already connected\n", __func__);
+      return -1;
+    }
+
+    double_connection = true;
   }
 
   if (nc == NULL) {
@@ -1107,6 +1503,7 @@ int ShipNodeOnWebsocketServerConnectionCallback(const char* ski, WebsocketCreato
     if (expected_fingerprint == NULL) {
       NODE_CONNECTION(nc)->is_trusted  = false;
       NODE_CONNECTION(nc)->provisional = true;
+      ShipNodeRejectDoubleConnection(nc, double_connection);
       EEBUS_MUTEX_UNLOCK(sn->mutex);
       return -1;
     }
@@ -1119,6 +1516,7 @@ int ShipNodeOnWebsocketServerConnectionCallback(const char* ski, WebsocketCreato
   if (!SkiMatches(NODE_CONNECTION(nc)->ski, ski)) {
     char* ski_copy = StringCopy(ski);
     if (ski_copy == NULL) {
+      ShipNodeRejectDoubleConnection(nc, double_connection);
       EEBUS_MUTEX_UNLOCK(sn->mutex);
       return -1;
     }
@@ -1131,9 +1529,18 @@ int ShipNodeOnWebsocketServerConnectionCallback(const char* ski, WebsocketCreato
   NODE_CONNECTION(nc)->peer_fingerprint = StringCopy(peer_fingerprint);
 
   if (NODE_CONNECTION_SERVER_CONNECT(nc, websocket_creator, sn->local_service_details->ship_id) != kEebusErrorOk) {
+    ShipNodeRejectDoubleConnection(nc, double_connection);
     EEBUS_MUTEX_UNLOCK(sn->mutex);
     SHIP_NODE_DEBUG_PRINTF("%s(), creating ship connection failed\n", __func__);
     return -1;
+  }
+
+  // The older connection stays open until the peer has sent its CMI message on
+  // this one, see ShipNodeOnIncomingConnectionEstablished(). A peer that drops
+  // the new connection straight after the WebSocket opens, as it does when it
+  // is itself dialling, then leaves the older connection as the only one.
+  if (double_connection) {
+    NODE_CONNECTION(nc)->incoming_double_pending = !NodeConnectionIsSupersededDialPending(NODE_CONNECTION(nc));
   }
 
   EEBUS_MUTEX_UNLOCK(sn->mutex);
@@ -1188,12 +1595,26 @@ void Stop(ShipNodeObject* self) {
   // Stop all active connections so Destruct never encounters a live connection.
   // Iterate with mutex held but release before SHIP_CONNECTION_STOP (blocks on
   // thread join) to avoid a deadlock with the connection's own close callback.
+  if (sn->double_connection_timer != NULL) {
+    EEBUS_TIMER_STOP(sn->double_connection_timer);
+  }
+
+  if (sn->dial_interval_timer != NULL) {
+    EEBUS_TIMER_STOP(sn->dial_interval_timer);
+  }
+
   for (size_t i = 0; i < NODE_CONNECTION_CONTAINER_GET_SIZE(sn->connections); ++i) {
     EEBUS_MUTEX_LOCK(sn->mutex);
-    NodeConnectionObject* nc = NODE_CONNECTION_CONTAINER_GET_WITH_INDEX(sn->connections, i);
-    ShipConnectionObject* sc = NODE_CONNECTION_RELEASE_SHIP_CONNECTION(nc);
+    NodeConnectionObject* nc    = NODE_CONNECTION_CONTAINER_GET_WITH_INDEX(sn->connections, i);
+    ShipConnectionObject* older = NODE_CONNECTION_RELEASE_SUPERSEDED_CONNECTION(nc);
+    ShipConnectionObject* sc    = NODE_CONNECTION_RELEASE_SHIP_CONNECTION(nc);
     NODE_CONNECTION_STOP_RETRY_TIMER(nc);
     EEBUS_MUTEX_UNLOCK(sn->mutex);
+
+    if (older != NULL) {
+      SHIP_CONNECTION_STOP(older);
+      ShipConnectionDelete(older);
+    }
 
     if (sc != NULL) {
       SHIP_CONNECTION_STOP(sc);
@@ -1222,6 +1643,8 @@ void ShipNodeRegisterSki(ShipNodeObject* self, const char* ski, bool is_trusted)
     NODE_CONNECTION(nc)->provisional = false;
 
     NODE_CONNECTION(nc)->pending_approval_id = 0;
+    // A registration is answered by a dial without waiting for the peer
+    NODE_CONNECTION(nc)->redial_grace = false;
   }
 
   EEBUS_MUTEX_UNLOCK(sn->mutex);
@@ -1255,14 +1678,21 @@ void ShipNodeUnregisterSki(ShipNodeObject* self, const char* ski) {
   ShipNode* const sn = SHIP_NODE(self);
 
   EEBUS_MUTEX_LOCK(sn->mutex);
-  NodeConnectionObject* nc = NODE_CONNECTION_CONTAINER_FIND_WITH_SKI(sn->connections, ski);
-  ShipConnectionObject* sc = NULL;
+  NodeConnectionObject* nc    = NODE_CONNECTION_CONTAINER_FIND_WITH_SKI(sn->connections, ski);
+  ShipConnectionObject* sc    = NULL;
+  ShipConnectionObject* older = NULL;
   if (nc != NULL) {
-    sc = NODE_CONNECTION_RELEASE_SHIP_CONNECTION(nc);
+    older = NODE_CONNECTION_RELEASE_SUPERSEDED_CONNECTION(nc);
+    sc    = NODE_CONNECTION_RELEASE_SHIP_CONNECTION(nc);
     NODE_CONNECTION_CONTAINER_REMOVE_WITH_SKI(sn->connections, ski);
   }
 
   EEBUS_MUTEX_UNLOCK(sn->mutex);
+
+  if (older != NULL) {
+    SHIP_CONNECTION_STOP(older);
+    ShipConnectionDelete(older);
+  }
 
   if (sc != NULL) {
     SHIP_CONNECTION_STOP(sc);

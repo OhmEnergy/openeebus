@@ -27,6 +27,12 @@
 #include "src/ship/websocket/websocket_debug.h"
 #include "src/ship/websocket/websocket_internal.h"
 
+/** Longest a destroyed websocket waits for its pending close to be flushed */
+static const uint32_t kCloseFlushTimeoutMs = 2000;
+static const uint32_t kCloseFlushPollMs    = 10;
+/** Sleep after each service pass: lws_service() returns at once while a TLS step waits for the peer */
+static const uint32_t kClientServiceYieldMs = 10;
+
 typedef struct WebsocketClient WebsocketClient;
 
 struct WebsocketClient {
@@ -41,6 +47,7 @@ struct WebsocketClient {
   const char* path;
   int port;
   const TlsCertificateObject* tls_cert;
+  bool tls_cert_config_failed;
   const char* remote_ski;
   const char* remote_fingerprint;
   struct lws_protocols protocols[2];
@@ -50,11 +57,12 @@ struct WebsocketClient {
 #define WEBSOCKET_CLIENT(obj) ((WebsocketClient*)(obj))
 
 static void Destruct(WebsocketObject* self);
+static void WebsocketClientClose(WebsocketObject* self, int32_t close_code, const char* reason);
 
 static const WebsocketInterface websocket_client_methods = {
     .destruct        = Destruct,
     .write           = WebsocketWrite,
-    .close           = WebsocketClose,
+    .close           = WebsocketClientClose,
     .is_closed       = WebsocketIsClosed,
     .get_close_error = WebsocketGetCloseError,
     .schedule_write  = WebsocketScheduleWrite,
@@ -77,6 +85,7 @@ static EebusError WebsocketClientTryStart(WebsocketClient* self);
 static int WebsocketClientOnClientEstablished(WebsocketClient* self);
 static int WebsocketClientOnClientConnectionError(WebsocketClient* self, const char* in, size_t len);
 static int WebsocketClientOnWsiDestroy(WebsocketClient* self);
+static int WebsocketClientOnSslContextCreated(WebsocketClient* self, void* ssl_ctx);
 static int
 WebsocketClientServiceCallback(struct lws* wsi, enum lws_callback_reasons reason, void* user, void* in, size_t len);
 
@@ -96,13 +105,14 @@ EebusError WebsocketClientConstruct(
   self->cancel = false;
   self->thread = NULL;
 
-  self->uri                = StringCopy(uri);
-  self->address            = NULL;
-  self->path               = NULL;
-  self->port               = 0;
-  self->tls_cert           = tls_cert;
-  self->remote_ski         = StringCopy(remote_ski);
-  self->remote_fingerprint = StringCopy(remote_fingerprint);
+  self->uri                    = StringCopy(uri);
+  self->address                = NULL;
+  self->path                   = NULL;
+  self->port                   = 0;
+  self->tls_cert               = tls_cert;
+  self->tls_cert_config_failed = false;
+  self->remote_ski             = StringCopy(remote_ski);
+  self->remote_fingerprint     = StringCopy(remote_fingerprint);
 
   self->protocols[0]
       = (struct lws_protocols){SHIP_WEBSOCKET_SUB_PROTOCOL, WebsocketClientServiceCallback, 0, 16 * 1024, 0, self, 0};
@@ -139,6 +149,7 @@ void* WebsocketClientLoop(void* parameters) {
 
   do {
     lws_service(ws->lws_ctx, 500);
+    EebusThreadUsleep((int32_t)(kClientServiceYieldMs * 1000));
   } while (!self->cancel && ws->wsi != NULL);
 
   return NULL;
@@ -180,7 +191,7 @@ struct lws_context* WebsocketClientLwsContextCreate(WebsocketClient* self) {
   // It will just allocate for 2 internal and 4 that we might use.
   static const uint32_t kFdLmitPerThread = 2 + 4;
 
-  const struct lws_context_creation_info lws_ctx_creation_info = (struct lws_context_creation_info){
+  struct lws_context_creation_info lws_ctx_creation_info = (struct lws_context_creation_info){
       .port      = CONTEXT_PORT_NO_LISTEN,
       .protocols = self->protocols,
       .gid       = (gid_t)-1,
@@ -194,13 +205,20 @@ struct lws_context* WebsocketClientLwsContextCreate(WebsocketClient* self) {
         "ECDHE-ECDSA-AES128-CCM8:"
         "ECDHE-ECDSA-AES128-SHA256",
 
-      .client_ssl_cert_mem     = TLS_CERTIFICATE_GET_CERTIFICATE(self->tls_cert),
-      .client_ssl_cert_mem_len = (unsigned int)TLS_CERTIFICATE_GET_CERTIFICATE_SIZE(self->tls_cert),
-      .client_ssl_key_mem      = TLS_CERTIFICATE_GET_PRIVATE_KEY(self->tls_cert),
-      .client_ssl_key_mem_len  = (unsigned int)TLS_CERTIFICATE_GET_PRIVATE_KEY_SIZE(self->tls_cert),
-
       .user = self,
   };
+
+  /*
+   * A certificate that configures itself is installed at
+   * LWS_CALLBACK_OPENSSL_LOAD_EXTRA_CLIENT_VERIFY_CERTS, onto the client TLS
+   * context lws creates with no TLS material of its own.
+   */
+  if (!TLS_CERTIFICATE_HAS_SSL_CTX_CONFIG(self->tls_cert)) {
+    lws_ctx_creation_info.client_ssl_cert_mem     = TLS_CERTIFICATE_GET_CERTIFICATE(self->tls_cert);
+    lws_ctx_creation_info.client_ssl_cert_mem_len = (unsigned int)TLS_CERTIFICATE_GET_CERTIFICATE_SIZE(self->tls_cert);
+    lws_ctx_creation_info.client_ssl_key_mem      = TLS_CERTIFICATE_GET_PRIVATE_KEY(self->tls_cert);
+    lws_ctx_creation_info.client_ssl_key_mem_len  = (unsigned int)TLS_CERTIFICATE_GET_PRIVATE_KEY_SIZE(self->tls_cert);
+  }
 
   if (WEBSOCKET_DEBUG == 2) {
     int logs = LLL_USER | LLL_ERR | LLL_WARN | LLL_NOTICE | LLL_DEBUG;
@@ -291,6 +309,13 @@ EebusError WebsocketClientTryStart(WebsocketClient* self) {
     return kEebusErrorInit;
   }
 
+  // lws ignores the verdict of the TLS context callback, so a node that
+  // could not present its certificate is stopped here, before it dials.
+  if (self->tls_cert_config_failed) {
+    WEBSOCKET_DEBUG_PRINTF("%s(), installing the client certificate failed\n", __func__);
+    return kEebusErrorInit;
+  }
+
   self->lws_connect_info = WebsocketClientConnectInfoCreate(self);
   if (self->lws_connect_info == NULL) {
     WEBSOCKET_DEBUG_PRINTF("%s(), creating libwebsocket connect info failed\n", __func__);
@@ -346,6 +371,15 @@ WebsocketObject* WebsocketClientOpenWithFingerprint(
 void Destruct(WebsocketObject* self) {
   WebsocketClient* const ws = WEBSOCKET_CLIENT(self);
 
+  // The service thread owns a pending close until it reports the connection closed. Give it
+  // time to flush the queued frames and the close frame before the thread is stopped.
+  if (WEBSOCKET(ws)->close_pending) {
+    for (uint32_t waited_ms = 0; !WEBSOCKET(ws)->close_done && (waited_ms < kCloseFlushTimeoutMs);
+         waited_ms += kCloseFlushPollMs) {
+      EebusThreadUsleep((int32_t)(kCloseFlushPollMs * 1000));
+    }
+  }
+
   ws->cancel = true;
 
   if (ws->thread != NULL) {
@@ -378,6 +412,34 @@ void Destruct(WebsocketObject* self) {
   }
 
   WebsocketDestruct(self);
+}
+
+void WebsocketClientClose(WebsocketObject* self, int32_t close_code, const char* reason) {
+  Websocket* const ws = WEBSOCKET(self);
+
+  // The frames queued just before a close (an SME abort, a protocol handshake error, a close
+  // announcement) are what tell the peer why. Keep the service thread running so it writes
+  // them out and then closes the socket with a close frame, instead of dropping the connection.
+  EEBUS_MUTEX_LOCK(ws->wr_mutex);
+  if (ws->close_pending) {
+    // Already closing: a second close must not cut short the flush in progress
+    EEBUS_MUTEX_UNLOCK(ws->wr_mutex);
+    return;
+  }
+
+  const bool defer = (ws->wsi != NULL) && !ws->is_closed;
+  if (defer) {
+    ws->close_error   = close_code;
+    ws->is_closed     = true;
+    ws->close_pending = true;
+    // The owner stops listening once it closes; nothing received from here on is for it
+    ws->callback = NULL;
+  }
+  EEBUS_MUTEX_UNLOCK(ws->wr_mutex);
+
+  if (!defer) {
+    WebsocketClose(self, close_code, reason);
+  }
 }
 
 // LWS Handlers
@@ -423,14 +485,29 @@ int WebsocketClientOnClientEstablished(WebsocketClient* self) {
     }
   }
 
+  WebsocketUserCallback(ws, kWebsocketCallbackTypeConnected, NULL, 0);
+
   lws_sul_schedule(ws->lws_ctx, 0, &ws->sul_stagger, WebsocketStaggerCallback, kWebsocketStaggerDelay);
   lws_callback_on_writable(wsi);
   return 0;
 }
 
+// lws frees the wsi once its connection has failed or closed. Forgetting it
+// stops the service loop and keeps the write scheduler off the freed wsi until
+// the connection owner closes the websocket. A pending close is complete then.
+static void WebsocketClientForgetWsi(Websocket* ws) {
+  EEBUS_MUTEX_LOCK(ws->wr_mutex);
+  ws->wsi = NULL;
+  if (ws->close_pending) {
+    ws->close_done = true;
+  }
+  EEBUS_MUTEX_UNLOCK(ws->wr_mutex);
+}
+
 int WebsocketClientOnClientConnectionError(WebsocketClient* self, const char* in, size_t len) {
   Websocket* const ws = WEBSOCKET(self);
   WEBSOCKET_DEBUG_PRINTF("client connection error: %s\n", (in != NULL) ? in : "(null)");
+  WebsocketClientForgetWsi(ws);
   WebsocketUserCallback(ws, kWebsocketCallbackTypeError, in, len);
   return 0;
 }
@@ -438,7 +515,21 @@ int WebsocketClientOnClientConnectionError(WebsocketClient* self, const char* in
 int WebsocketClientOnWsiDestroy(WebsocketClient* self) {
   Websocket* const ws = WEBSOCKET(self);
   WEBSOCKET_DEBUG_PRINTF("Destroying the wsi\n");
+  WebsocketClientForgetWsi(ws);
   WebsocketUserCallback(ws, kWebsocketCallbackTypeClose, "", 0);
+  return 0;
+}
+
+int WebsocketClientOnSslContextCreated(WebsocketClient* self, void* ssl_ctx) {
+  if (!TLS_CERTIFICATE_HAS_SSL_CTX_CONFIG(self->tls_cert)) {
+    return 0;
+  }
+
+  if (TLS_CERTIFICATE_CONFIGURE_SSL_CTX(self->tls_cert, ssl_ctx) != 0) {
+    self->tls_cert_config_failed = true;
+    return -1;
+  }
+
   return 0;
 }
 
@@ -449,12 +540,23 @@ int WebsocketClientServiceCallback(
     void* in,
     size_t len
 ) {
-  UNUSED(user);
   WebsocketClient* const ws = lws_context_user(lws_get_context(wsi));
 
   WEBSOCKET_DEBUG_PRINTF("%s(), reason = %s\n", __func__, WebsocketLwsReasonToString(reason));
 
   switch (reason) {
+    // The new client TLS context arrives in the user parameter
+    case LWS_CALLBACK_OPENSSL_LOAD_EXTRA_CLIENT_VERIFY_CERTS: {
+      return WebsocketClientOnSslContextCreated(ws, user);
+    }
+
+    // The same refusal as on the server, for a peer the node dials. The TLS
+    // handshake is over and the upgrade request is not yet sent, so a refused
+    // peer never sees a connection.
+    case LWS_CALLBACK_CLIENT_APPEND_HANDSHAKE_HEADER: {
+      return WebsocketPeerCertificateIsGenuine(wsi) ? 0 : -1;
+    }
+
     case LWS_CALLBACK_CLIENT_ESTABLISHED: {
       return WebsocketClientOnClientEstablished(ws);
     }
@@ -471,8 +573,16 @@ int WebsocketClientServiceCallback(
       return WebsocketOnReceive(WEBSOCKET_OBJECT(ws), in, len);
     }
 
-    case LWS_CALLBACK_CLIENT_CLOSED: {
+    case LWS_CALLBACK_CLIENT_CLOSED:
+    // lws reports a client closed during the upgrade request as an HTTP client close
+    case LWS_CALLBACK_CLOSED_CLIENT_HTTP: {
       return WebsocketClientOnWsiDestroy(ws);
+    }
+
+    // Last callback before lws frees the wsi, whatever closed it
+    case LWS_CALLBACK_WSI_DESTROY: {
+      WebsocketClientForgetWsi(WEBSOCKET(ws));
+      return 0;
     }
 
     default: {

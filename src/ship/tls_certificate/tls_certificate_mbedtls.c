@@ -173,21 +173,33 @@ const char* CalcSubjectKeyIdStringWithBuf(const mbedtls_x509_crt* cert, unsigned
   p += 1;
   len -= 1;
 
-  // Calculate SHA1 hash of the remaining raw key data
+  // The SKI identifies the peer, so a digest is used only once two consecutive
+  // computations of it agree.
+  static const int kMaxAttempts = 4;
   unsigned char sha1[20];
+  unsigned char prev[20];
+  for (int i = 0; i < kMaxAttempts; i++) {
 #if MBEDTLS_VERSION_MAJOR >= 4
-  // mbedTLS 4.x removed the legacy hash API, use PSA
-  size_t sha1_len = 0;
-  int ret         = (int)psa_hash_compute(PSA_ALG_SHA_1, p, len, sha1, sizeof(sha1), &sha1_len);
+    // mbedTLS 4.x removed the legacy hash API, use PSA
+    size_t sha1_len = 0;
+    int ret         = (int)psa_hash_compute(PSA_ALG_SHA_1, p, len, sha1, sizeof(sha1), &sha1_len);
 #else
-  int ret = mbedtls_sha1(p, len, sha1);
+    int ret = mbedtls_sha1(p, len, sha1);
 #endif
-  if (ret != 0) {
-    TLS_CERTIFICATE_MBEDTLS_DEBUG_PRINTF("mbedtls_sha1 failed: -0x%04X\n", -ret);
-    return NULL;
+    if (ret != 0) {
+      TLS_CERTIFICATE_MBEDTLS_DEBUG_PRINTF("mbedtls_sha1 failed: -0x%04X\n", -ret);
+      return NULL;
+    }
+
+    if ((i > 0) && (memcmp(sha1, prev, sizeof(sha1)) == 0)) {
+      return StringWithHex(sha1, sizeof(sha1));
+    }
+
+    memcpy(prev, sha1, sizeof(sha1));
   }
 
-  return StringWithHex(sha1, sizeof(sha1));
+  TLS_CERTIFICATE_MBEDTLS_DEBUG_PRINTF("SHA1 of the public key is not stable\n");
+  return NULL;
 }
 
 const char* CalcSubjectKeyIdString(const mbedtls_x509_crt* cert) {
@@ -407,6 +419,35 @@ const char* TlsCertificateCalcPublicKeySki(const uint8_t* cert, size_t cert_size
   const char* const ski = CalcSubjectKeyIdString(&x509_cert);
   mbedtls_x509_crt_free(&x509_cert);
   return ski;
+}
+
+bool TlsCertificateHasGenuineSki(const uint8_t* cert, size_t cert_size) {
+  if ((cert == NULL) || (cert_size == 0)) {
+    return false;
+  }
+
+  if (!CryptoInit()) {
+    return false;
+  }
+
+  mbedtls_x509_crt x509_cert;
+  mbedtls_x509_crt_init(&x509_cert);
+  if (mbedtls_x509_crt_parse_der(&x509_cert, cert, cert_size) != 0) {
+    mbedtls_x509_crt_free(&x509_cert);
+    return false;
+  }
+
+  // A hardware SHA-1 can return a wrong digest once in a while. A spoofed SKI
+  // never matches its key, so hashing again cannot let one through.
+  bool genuine = false;
+  for (int attempt = 0; (attempt < 2) && !genuine; ++attempt) {
+    const char* const computed = CalcSubjectKeyIdString(&x509_cert);
+    genuine                    = (computed != NULL) && CheckSki(&x509_cert, computed);
+    StringDelete((char*)computed);
+  }
+
+  mbedtls_x509_crt_free(&x509_cert);
+  return genuine;
 }
 
 const char* TlsCertificateCalcFingerprintSha256(const uint8_t* cert, size_t cert_size) {

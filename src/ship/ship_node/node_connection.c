@@ -20,6 +20,7 @@
 
 #include "node_connection.h"
 #include "node_connection_internal.h"
+#include "ship_node_config.h"
 
 #include "src/common/eebus_malloc.h"
 #include "src/common/eebus_timer/eebus_timer.h"
@@ -39,6 +40,10 @@ static void ScheduleRetry(NodeConnectionObject* self, uint32_t delay_ms);
 static bool OnHandshakeComplete(NodeConnectionObject* self);
 static EebusError ClientConnect(NodeConnectionObject* self, WebsocketCreatorObject* wsc, const char* ship_id);
 static EebusError ServerConnect(NodeConnectionObject* self, WebsocketCreatorObject* wsc, const char* ship_id);
+static bool SupersedeConnection(NodeConnectionObject* self);
+static ShipConnectionObject* ReleaseSupersededConnection(NodeConnectionObject* self);
+static void RestoreSupersededConnection(NodeConnectionObject* self);
+static void SwapSupersededConnection(NodeConnectionObject* self);
 
 static const NodeConnectionInterface node_connection_methods = {
     .destruct                = Destruct,
@@ -53,11 +58,23 @@ static const NodeConnectionInterface node_connection_methods = {
     .on_handshake_complete   = OnHandshakeComplete,
     .client_connect          = ClientConnect,
     .server_connect          = ServerConnect,
+
+    .supersede_connection          = SupersedeConnection,
+    .release_superseded_connection = ReleaseSupersededConnection,
+    .restore_superseded_connection = RestoreSupersededConnection,
+    .swap_superseded_connection    = SwapSupersededConnection,
 };
 
 static EebusError
 NodeConnectionConstruct(NodeConnection* nc, const char* ski, struct ShipNode* owner, NodeConnectionRetryFn retry_fn);
 static uint32_t RetryDelayMs(int attempt_cnt);
+
+static void ForgetDial(NodeConnection* nc, const ShipConnectionObject* sc) {
+  if ((sc != NULL) && (nc->dialed_connection == sc)) {
+    nc->dialed_connection = NULL;
+    nc->dial_in_flight    = false;
+  }
+}
 
 EebusError
 NodeConnectionConstruct(NodeConnection* nc, const char* ski, struct ShipNode* owner, NodeConnectionRetryFn retry_fn) {
@@ -79,6 +96,15 @@ NodeConnectionConstruct(NodeConnection* nc, const char* ski, struct ShipNode* ow
   nc->service_details      = NULL;
   nc->owner                = owner;
   nc->retry_timer          = NULL;
+
+  nc->superseded                    = NULL;
+  nc->dialed_connection             = NULL;
+  nc->dial_in_flight                = false;
+  nc->incoming_double_pending       = false;
+  nc->dial_deferred                 = false;
+  nc->redial_grace                  = false;
+  nc->superseded_handshake_complete = false;
+  nc->device_writer                 = NULL;
 
   if (retry_fn == NULL) {
     return kEebusErrorInputArgumentNull;
@@ -139,13 +165,15 @@ bool IsAttemptRunning(const NodeConnectionObject* self) {
 }
 
 bool OwnsConnection(const NodeConnectionObject* self, const ShipConnectionObject* sc) {
-  return NODE_CONNECTION(self)->connection == sc;
+  const NodeConnection* const nc = NODE_CONNECTION(self);
+  return (sc != NULL) && ((nc->connection == sc) || (nc->superseded == sc));
 }
 
 ShipConnectionObject* ReleaseShipConnection(NodeConnectionObject* self) {
   NodeConnection* const nc = NODE_CONNECTION(self);
 
   ShipConnectionObject* sc = nc->connection;
+  ForgetDial(nc, sc);
 
   nc->connection          = NULL;
   nc->pending_approval_id = 0;
@@ -154,19 +182,31 @@ ShipConnectionObject* ReleaseShipConnection(NodeConnectionObject* self) {
 }
 
 static uint32_t RetryDelayMs(int attempt_cnt) {
+  static const uint32_t kMaxDelayMs = SHIP_NODE_RETRY_MAX_DELAY_MS;
+  static const uint32_t kFactor     = SHIP_NODE_RETRY_DELAY_FACTOR;
+
   if (attempt_cnt <= 1) {
-    return 0;
+    return (SHIP_NODE_RETRY_FIRST_DELAY_MS < kMaxDelayMs) ? SHIP_NODE_RETRY_FIRST_DELAY_MS : kMaxDelayMs;
   }
 
-  if (attempt_cnt == 2) {
-    return 3000;
+  uint32_t delay_ms = (SHIP_NODE_RETRY_INITIAL_DELAY_MS < kMaxDelayMs) ? SHIP_NODE_RETRY_INITIAL_DELAY_MS : kMaxDelayMs;
+  for (int i = 2; (i < attempt_cnt) && (kFactor > 1) && (delay_ms < kMaxDelayMs); ++i) {
+    delay_ms = (delay_ms > (kMaxDelayMs / kFactor)) ? kMaxDelayMs : (delay_ms * kFactor);
   }
 
-  return 10000;
+  return delay_ms;
 }
 
+// Returns the delay before the peer is dialled again. A connection that reached
+// data exchange, whichever side dialled it, leaves the peer a redial grace first.
 uint32_t OnConnectionClosed(NodeConnectionObject* self) {
   NodeConnection* const nc = NODE_CONNECTION(self);
+
+  static const uint32_t kRedialGraceMs = SHIP_NODE_PEER_REDIAL_GRACE_MS;
+
+  const bool grace = (kRedialGraceMs > 0) && (nc->connection != NULL) && nc->handshake_complete;
+
+  ForgetDial(nc, nc->connection);
 
   nc->connection          = NULL;
   nc->pending_approval_id = 0;
@@ -177,7 +217,13 @@ uint32_t OnConnectionClosed(NodeConnectionObject* self) {
 
   nc->attempt_cnt++;
 
-  return RetryDelayMs(nc->attempt_cnt);
+  const uint32_t delay_ms = RetryDelayMs(nc->attempt_cnt);
+  if (!grace) {
+    return delay_ms;
+  }
+
+  nc->redial_grace = true;
+  return (delay_ms > kRedialGraceMs) ? delay_ms : kRedialGraceMs;
 }
 
 void StopRetryTimer(NodeConnectionObject* self) {
@@ -208,6 +254,7 @@ bool OnHandshakeComplete(NodeConnectionObject* self) {
 
   nc->handshake_complete = true;
   nc->attempt_cnt        = 0;
+  nc->redial_grace       = false;
 
   return true;
 }
@@ -232,6 +279,8 @@ EebusError ClientConnect(NodeConnectionObject* self, WebsocketCreatorObject* wsc
   const EebusError start_err = SHIP_CONNECTION_START(nc->connection, wsc);
   if (start_err == kEebusErrorOk) {
     nc->is_attempt_running = true;
+    nc->dialed_connection  = nc->connection;
+    nc->dial_in_flight     = true;
     return kEebusErrorOk;
   }
 
@@ -252,4 +301,64 @@ EebusError ServerConnect(NodeConnectionObject* self, WebsocketCreatorObject* wsc
   nc->is_attempt_running = true;
   SHIP_CONNECTION_START(nc->connection, wsc);
   return kEebusErrorOk;
+}
+
+bool SupersedeConnection(NodeConnectionObject* self) {
+  NodeConnection* const nc = NODE_CONNECTION(self);
+
+  if ((nc->connection == NULL) || (nc->superseded != NULL)) {
+    return false;
+  }
+
+  nc->superseded                    = nc->connection;
+  nc->superseded_handshake_complete = nc->handshake_complete;
+  nc->connection                    = NULL;
+  nc->pending_approval_id           = 0;
+  nc->is_attempt_running            = false;
+  nc->handshake_complete            = false;
+  return true;
+}
+
+ShipConnectionObject* ReleaseSupersededConnection(NodeConnectionObject* self) {
+  NodeConnection* const nc = NODE_CONNECTION(self);
+
+  ShipConnectionObject* const sc = nc->superseded;
+  ForgetDial(nc, sc);
+
+  nc->superseded                    = NULL;
+  nc->superseded_handshake_complete = false;
+  nc->incoming_double_pending       = false;
+  return sc;
+}
+
+void RestoreSupersededConnection(NodeConnectionObject* self) {
+  NodeConnection* const nc = NODE_CONNECTION(self);
+
+  ForgetDial(nc, nc->connection);
+
+  nc->connection                    = nc->superseded;
+  nc->handshake_complete            = nc->superseded_handshake_complete;
+  nc->superseded                    = NULL;
+  nc->superseded_handshake_complete = false;
+  nc->incoming_double_pending       = false;
+  nc->pending_approval_id           = 0;
+  nc->is_attempt_running            = (nc->connection != NULL);
+}
+
+void SwapSupersededConnection(NodeConnectionObject* self) {
+  NodeConnection* const nc = NODE_CONNECTION(self);
+
+  if ((nc->connection == NULL) || (nc->superseded == NULL)) {
+    return;
+  }
+
+  ShipConnectionObject* const sc = nc->connection;
+  const bool complete            = nc->handshake_complete;
+
+  nc->connection                    = nc->superseded;
+  nc->handshake_complete            = nc->superseded_handshake_complete;
+  nc->superseded                    = sc;
+  nc->superseded_handshake_complete = complete;
+  nc->incoming_double_pending       = false;
+  nc->pending_approval_id           = 0;
 }

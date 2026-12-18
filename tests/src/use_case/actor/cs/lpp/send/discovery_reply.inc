@@ -301,7 +301,7 @@ static constexpr char discovery_reply[] = R"({
                               ]
                             },
                             {
-                              "featureType": "DeviceDiagnosis"
+                              "featureType": "Generic"
                             },
                             {
                               "role": "client"
